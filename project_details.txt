@@ -1,0 +1,1312 @@
+# `architecture&stack.md`
+
+## 1. System Overview & Three-Plane Architecture
+
+**VoxEval** is a full-duplex AI technical interviewer engineered for Linux. It eliminates the multi-second latency of cascaded voice bots (`STT → RAG → LLM → TTS`) and avoids external supervisor HTTP race conditions by splitting execution into three decoupled planes:
+
+1. **Pre-Flight Context Plane (0–4 s before call):** Fetches a GitHub repository, web URL, or raw resume/JD text, chunks the content, computes dense embeddings locally on CPU via ONNX (`BAAI/bge-small-en-v1.5`), stores lexical (`FTS5`) and vector (`sqlite-vec`) indexes in a single SQLite database, and compiles a structured 4-question rubric plan via `Gemini 3.5 Flash Lite`.
+2. **Fast Audio & Tool-Driven FSM Plane (Real-Time WebRTC):** Streams bidirectional Opus/PCM audio between the browser and `Gemini 3.8 Live` over Pipecat's `SmallWebRTCTransport`. `Gemini 3.8 Live` handles natural prosody, backchanneling, and barge-in natively while driving interview progression through two non-blocking local tools (`search_codebase` and `advance_question`).
+3. **VAD-Aligned Shadow ASR & Post-Call Evaluation Plane (Async):** Mirrors user speech bounded strictly by `SileroVADAnalyzer` turn events (`UserStartedSpeakingFrame` / `UserStoppedSpeakingFrame`) to Groq `whisper-large-v3-turbo` for high-accuracy technical transcription. Upon disconnect, `Gemini 3.8 Flash` (with automatic fallback to `Gemma 4 31B`) grades the full transcript against the rubric and retrieved chunks to emit a citation-verified scorecard.
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                         1. PRE-FLIGHT CONTEXT PLANE                          │
+│  [GitHub Repo / URL / Resume / JD]                                           │
+│         │                                                                    │
+│         ├──▶ (httpx + trafilatura) ──▶ [800-char Semantic Chunker]           │
+│         │                                     │                              │
+│         │                                     ├──▶ [FastEmbed ONNX (384-d)]  │
+│         │                                     ▼                              │
+│         │                            [SQLite WAL: FTS5 + sqlite-vec]         │
+│         ▼                                                                    │
+│  [Gemini 3.5 Flash Lite] ──▶ [Pydantic InterviewPlan (4 Questions + Probes)] │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │ Seeds Q1 & FSM Rules
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                 2. FAST FULL-DUPLEX AUDIO & TOOL PLANE (PIPECAT)             │
+│                                                                              │
+│  [Browser Mic/Speaker] ◀══ WebRTC (Opus) ══▶ [SmallWebRTCTransport + VAD]    │
+│                                                    │               ▲         │
+│                         ┌──────────────────────────┘               │         │
+│                         ▼ (16 kHz PCM + 0.5s preroll)              │         │
+│               ┌───────────────────┐                                │         │
+│               │ ParallelPipeline  │                                │         │
+│               └─────────┬─────────┘                                │         │
+│            ┌────────────┴────────────┐                             │         │
+│            ▼ (Branch 1: Live)        ▼ (Branch 2: VAD Turn Tap)    │         │
+│  [GeminiLiveLLMService]        [TurnAudioBufferProcessor]          │         │
+│  (models/gemini-3.8-live)            │                             │         │
+│    │  ▲                              │                             │         │
+│    │  ├── search_codebase() ─────────┼──▶ [Local ONNX + SQLite RRF (<25ms)]  │
+│    │  └── advance_question() ────────┼──▶ [In-Memory FSM & Next Q Rubric]   │
+│    └─────────────── (24 kHz PCM Audio Output) ─────────────────────┘         │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                3. VAD-ALIGNED TRANSCRIPTION & POST-CALL GRADER               │
+│                                                                              │
+│  [VAD-Bounded Turn WAV] ──▶ [Groq Whisper Large v3 Turbo] ──▶ [SQLite turns] │
+│                                                                    │         │
+│                                       ┌────────────────────────────┘         │
+│                                       ▼ (On WebRTC Disconnect)               │
+│               [Gemini 3.8 Flash (Fallback: Gemma 4 31B)]                     │
+│               └──▶ [reports/{session_id}.json & .md (Cited Scorecard)]       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+```
+
+---
+
+## 2. Why This Hybrid Design Works Without Bottlenecks
+
+* **Zero-Latency Local Vector + Lexical Retrieval (<25 ms):** Running `BAAI/bge-small-en-v1.5` via ONNX Runtime (`fastembed`) inside `asyncio.to_thread()` computes a 384-dimensional query embedding on CPU in ~12–18 ms and executes `sqlite-vec` cosine search + `FTS5` BM25 fusion in ~3 ms—eliminating network round-trips for embeddings while preserving semantic + exact symbol recall.
+* **Deterministic FSM Without Supervisor Race Conditions:** Instead of racing a second LLM call inside a tight timeout on every turn, `Gemini 3.8 Live` calls `advance_question()` directly when a candidate answers or exhausts their single follow-up probe (`max_followups = 1`). Python tracks state transitions (`CORE_QUESTION → PROBE_FOLLOWUP → ADVANCE / CONCLUDE`) and dynamically returns the next question's rubric in the tool response.
+* **Clean Sentence-Aligned Shadow Transcripts:** Buffering PCM audio strictly between `UserStartedSpeakingFrame` and `UserStoppedSpeakingFrame` (with a 300 ms pre-speech ring buffer) avoids mid-word slicing, skips silent/noise clicks (<0.4 s), and preserves exact technical vocabulary (*Raft*, *WAL*, *eBPF*, *mvcc*) for post-call grading.
+
+---
+
+## 3. Technology Stack & Quota Allocation
+
+| Layer | Component / Model | Execution / Free-Tier Quota | Responsibility |
+| --- | --- | --- | --- |
+| **Runtime & Web Server** | Python 3.12, `FastAPI`, `Uvicorn`, `uv` | Local Linux CPU (~350 MB RAM) | Async HTTP signaling, pre-flight ingestion, and background report generation. |
+| **Voice Pipeline** | `Pipecat` (`pipecat-ai[webrtc,google,silero]`) | Local Linux CPU | Frame-based WebRTC transport, Silero VAD turn boundaries, and Gemini Live lifecycle. |
+| **WebRTC Frontend** | `pipecat-ai-small-webrtc-prebuilt` | Browser (`localhost:7860/prebuilt/`) | Zero-React browser audio client with automatic SDP/ICE negotiation. |
+| **Full-Duplex Voice Actor** | `models/gemini-3.8-live` | Google AI Studio (**Unlimited RPM / Unlimited RPD / 65K TPM**) | Native speech-to-speech conversation, barge-in handling, and non-blocking tool execution. |
+| **Local Embedding Model** | `BAAI/bge-small-en-v1.5` (`fastembed` ONNX) | Local Linux CPU (~130 MB RAM, 384-dim) | Zero-API-cost dense embeddings for pre-flight indexing and <25 ms mid-call RAG queries. |
+| **Hybrid RAG & State DB** | `SQLite 3` (`WAL` + `FTS5` + `sqlite-vec`) | Local Disk (`data/voxeval.db`) | Transactional BM25 + cosine vector store merged via Reciprocal Rank Fusion (RRF). |
+| **Shadow Transcription** | `whisper-large-v3-turbo` | Groq Free Tier (**20 RPM / 7,200 audio sec/hr**) | Transcribes VAD-delimited candidate speech turns for accurate technical verification. |
+| **Pre-Flight Planner** | `gemini-3.5-flash-lite` | Google AI Studio (**15 RPM / 500 RPD / 250K TPM**) | Extracts technical claims from ingested artifacts and compiles the 4-question Pydantic rubric. |
+| **Post-Call Grader** | `gemini-3.8-flash` (Fallback: `gemma-4-31b-it`) | Google AI Studio (**20 RPD** / Fallback: **14.4K RPD**) | Evaluates full transcript + retrieved chunks into a citation-enforced JSON & Markdown report. |
+
+---
+
+## 4. Database Schema (`data/voxeval.db`)
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    candidate_name TEXT NOT NULL,
+    role_title TEXT NOT NULL,
+    source_uri TEXT NOT NULL,
+    interview_plan_json TEXT NOT NULL,
+    status TEXT DEFAULT 'ready',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    source_file TEXT NOT NULL,
+    content TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+);
+
+-- External-content FTS5 index kept synchronized via triggers
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    content,
+    source_file,
+    content='chunks',
+    content_rowid='chunk_id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, content, source_file)
+    VALUES (new.chunk_id, new.content, new.source_file);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, content, source_file)
+    VALUES ('delete', old.chunk_id, old.content, old.source_file);
+END;
+
+-- 384-dim cosine vector index matching BAAI/bge-small-en-v1.5
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+    chunk_id INTEGER PRIMARY KEY,
+    session_id TEXT PARTITION KEY,
+    embedding float[384] distance_metric=cosine
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    question_idx INTEGER NOT NULL,
+    speaker TEXT NOT NULL, -- 'candidate' | 'fsm_event'
+    content TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+```
+
+---
+
+## 5. Verification & Failure-Mode Guardrails
+
+| Potential Failure Point | Verified Architectural Fix |
+| --- | --- |
+| **FTS5 external-content table returning empty results** | Explicit `AFTER INSERT` / `AFTER DELETE` SQLite triggers keep `chunks_fts` synchronized with `chunks`. |
+| **Vector dimension mismatch in `sqlite-vec**` | `chunks_vec` is locked to `float[384]` matching `BAAI/bge-small-en-v1.5` output vectors. |
+| **ONNX embedding blocking WebRTC audio frames** | All `fastembed` encoding and SQLite queries execute inside `await asyncio.to_thread(...)`. |
+| **Whisper hallucinating on short coughs/noise** | `TurnAudioBufferProcessor` discards VAD segments shorter than 0.40 seconds (`12,800` bytes at 16 kHz 16-bit mono) and prepends a 300 ms pre-speech ring buffer so opening words are never clipped. |
+| **Trickle ICE failure in browser WebRTC** | `main.py` implements both `POST /api/offer` (SDP exchange) and `PATCH /api/offer` (ICE candidate updates) keyed by `pc_id`. |
+| **Gemini 3.8 Flash 20 RPD quota exhaustion** | `evaluator.py` catches API rate-limit errors (`429`) and automatically retries grading with `gemma-4-31b-it` (14,400 RPD). |
+
+```
+
+---
+
+# `implementation.md`
+
+```markdown
+# Complete Implementation Guide
+
+## 1. Repository Layout
+
+```text
+voxeval/
+├── pyproject.toml
+├── .env
+├── data/                       # Auto-created SQLite WAL database
+├── reports/                    # Generated JSON & Markdown scorecards
+└── src/
+    ├── __init__.py
+    ├── config.py               # Settings & model constants
+    ├── schemas.py              # Pydantic contracts (Plan, FSM, Report)
+    ├── db.py                   # SQLite WAL, FTS5 triggers, sqlite-vec & FastEmbed RRF
+    ├── preflight.py            # GitHub repo / URL / text ingestion & rubric planner
+    ├── transcriber.py          # VAD-aligned audio buffer & Groq Whisper shadow ASR
+    ├── bot.py                  # Pipecat SmallWebRTC + Gemini 3.8 Live + FSM tools
+    ├── evaluator.py            # Post-call evidence-cited grader with fallback
+    └── main.py                 # FastAPI signaling server (POST + PATCH /api/offer)
+
+```
+
+---
+
+## 2. Core Source Files
+
+### `src/config.py`
+
+```python
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    google_api_key: str
+    groq_api_key: str
+
+    actor_model: str = "models/gemini-3.8-live"
+    planner_model: str = "gemini-3.5-flash-lite"
+    grader_model: str = "gemini-3.8-flash"
+    grader_fallback_model: str = "gemma-4-31b-it"
+    shadow_asr_model: str = "whisper-large-v3-turbo"
+    local_embedding_model: str = "BAAI/bge-small-en-v1.5"
+
+    db_path: str = "data/voxeval.db"
+    reports_dir: str = "reports"
+
+settings = Settings()
+
+```
+
+---
+
+### `src/schemas.py`
+
+```python
+from typing import Literal
+from pydantic import BaseModel, Field
+
+class InterviewQuestion(BaseModel):
+    question_id: str = Field(description="Short slug, e.g., q1_raft_consensus")
+    topic: str
+    core_question: str = Field(description="Concise spoken technical question (1-2 sentences)")
+    expected_concepts: list[str] = Field(description="2-4 concrete technical concepts expected in a strong answer")
+    followup_probe: str = Field(description="Single targeted follow-up if candidate misses a key concept")
+    source_chunk_id: int = Field(description="Primary chunk_id grounding this question")
+
+class InterviewPlan(BaseModel):
+    candidate_name: str
+    role_title: str
+    context_summary: str
+    questions: list[InterviewQuestion] = Field(min_length=3, max_length=5)
+
+class QuestionScore(BaseModel):
+    question_id: str
+    topic: str
+    score: int = Field(ge=0, le=5)
+    evidence_quote: str = Field(description="Verbatim quote from candidate transcript supporting the score")
+    grounded_chunk_id: int = Field(description="Chunk ID from ingested material used as ground truth")
+    strengths: list[str]
+    gaps: list[str]
+
+class EvaluationReport(BaseModel):
+    session_id: str
+    candidate_name: str
+    role_title: str
+    overall_score: float = Field(ge=0.0, le=5.0)
+    hire_recommendation: Literal["STRONG_YES", "YES", "LEAN_NO", "NO"]
+    executive_summary: str
+    question_breakdown: list[QuestionScore]
+
+```
+
+---
+
+### `src/db.py`
+
+```python
+import asyncio
+import os
+import re
+import sqlite3
+import struct
+import threading
+import sqlite_vec
+from fastembed import TextEmbedding
+from src.config import settings
+
+_embedder: TextEmbedding | None = None
+_embedder_lock = threading.Lock()
+
+def get_embedder() -> TextEmbedding:
+    global _embedder
+    if _embedder is None:
+        with _embedder_lock:
+            if _embedder is None:
+                _embedder = TextEmbedding(model_name=settings.local_embedding_model)
+    return _embedder
+
+def serialize_f32(vec: list[float]) -> bytes:
+    if len(vec) != 384:
+        raise ValueError(f"Expected 384-dim vector, got {len(vec)}")
+    return struct.pack(f"{len(vec)}f", *vec)
+
+def embed_texts_sync(texts: list[str]) -> list[list[float]]:
+    model = get_embedder()
+    return [emb.tolist() for emb in model.embed(texts)]
+
+def get_db() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(settings.db_path), exist_ok=True)
+    conn = sqlite3.connect(settings.db_path, check_same_thread=False)
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.enable_load_extension(False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            candidate_name TEXT NOT NULL,
+            role_title TEXT NOT NULL,
+            source_uri TEXT NOT NULL,
+            interview_plan_json TEXT NOT NULL,
+            status TEXT DEFAULT 'ready',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS chunks (
+            chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            source_file TEXT NOT NULL,
+            content TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+            content,
+            source_file,
+            content='chunks',
+            content_rowid='chunk_id',
+            tokenize='porter unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+            INSERT INTO chunks_fts(rowid, content, source_file)
+            VALUES (new.chunk_id, new.content, new.source_file);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+            INSERT INTO chunks_fts(chunks_fts, rowid, content, source_file)
+            VALUES ('delete', old.chunk_id, old.content, old.source_file);
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
+            chunk_id INTEGER PRIMARY KEY,
+            session_id TEXT PARTITION KEY,
+            embedding float[384] distance_metric=cosine
+        );
+
+        CREATE TABLE IF NOT EXISTS turns (
+            turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            question_idx INTEGER NOT NULL,
+            speaker TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+    conn.commit()
+
+def hybrid_search_sync(
+    conn: sqlite3.Connection,
+    session_id: str,
+    query_text: str,
+    top_k: int = 3,
+    rrf_k: int = 60,
+) -> list[dict]:
+    query_vec = embed_texts_sync([query_text])[0]
+
+    # 1. Dense Cosine Vector Search via sqlite-vec
+    vec_rows = conn.execute(
+        """
+        SELECT chunk_id, distance
+        FROM chunks_vec
+        WHERE session_id = ? AND embedding MATCH ? AND k = 12
+        """,
+        (session_id, serialize_f32(query_vec)),
+    ).fetchall()
+
+    # 2. Lexical BM25 Search via FTS5
+    safe_tokens = [f'"{tok}"' for tok in re.findall(r"[a-zA-Z0-9_]+", query_text)]
+    fts_rows = []
+    if safe_tokens:
+        fts_query = " OR ".join(safe_tokens)
+        fts_rows = conn.execute(
+            """
+            SELECT c.chunk_id, bm25(chunks_fts) AS score
+            FROM chunks_fts f
+            JOIN chunks c ON c.chunk_id = f.rowid
+            WHERE chunks_fts MATCH ? AND c.session_id = ?
+            ORDER BY score LIMIT 12
+            """,
+            (fts_query, session_id),
+        ).fetchall()
+
+    # 3. Reciprocal Rank Fusion (RRF)
+    rrf_scores: dict[int, float] = {}
+    for rank, (cid, _) in enumerate(vec_rows, start=1):
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (rrf_k + rank)
+    for rank, (cid, _) in enumerate(fts_rows, start=1):
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (rrf_k + rank)
+
+    ranked_ids = sorted(rrf_scores, key=rrf_scores.get, reverse=True)[:top_k]
+    results = []
+    for cid in ranked_ids:
+        row = conn.execute(
+            "SELECT chunk_id, source_file, content FROM chunks WHERE chunk_id = ?",
+            (cid,),
+        ).fetchone()
+        if row:
+            results.append({"chunk_id": row[0], "source_file": row[1], "content": row[2]})
+    return results
+
+async def hybrid_search(
+    conn: sqlite3.Connection,
+    session_id: str,
+    query_text: str,
+    top_k: int = 3,
+) -> list[dict]:
+    return await asyncio.to_thread(hybrid_search_sync, conn, session_id, query_text, top_k)
+
+```
+
+---
+
+### `src/preflight.py`
+
+```python
+import asyncio
+import re
+import sqlite3
+import httpx
+import trafilatura
+from google import genai
+from src.config import settings
+from src.db import embed_texts_sync, serialize_f32
+from src.schemas import InterviewPlan
+
+genai_client = genai.Client(api_key=settings.google_api_key)
+
+ALLOWED_EXTS = (".py", ".ts", ".tsx", ".js", ".go", ".rs", ".java", ".cpp", ".md", ".sql")
+
+def _chunk_text(text: str, source_file: str, chunk_size: int = 850, overlap: int = 120) -> list[tuple[str, str]]:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
+    if not cleaned:
+        return []
+    chunks = []
+    start = 0
+    while start < len(cleaned):
+        end = start + chunk_size
+        snippet = cleaned[start:end]
+        chunks.append((source_file, f"[{source_file}]\n{snippet}"))
+        start += chunk_size - overlap
+    return chunks
+
+async def _fetch_github_repo(repo_url: str) -> list[tuple[str, str]]:
+    match = re.match(r"https?://github\.com/([^/]+)/([^/#?]+)", repo_url.strip())
+    if not match:
+        return []
+    owner, repo = match.group(1), match.group(2).removesuffix(".git")
+    documents: list[tuple[str, str]] = []
+
+    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+        tree_data = None
+        branch_used = "main"
+        for branch in ("main", "master"):
+            resp = await client.get(
+                f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1",
+                headers={"Accept": "application/vnd.github+json"},
+            )
+            if resp.status_code == 200:
+                tree_data = resp.json()
+                branch_used = branch
+                break
+
+        if not tree_data or "tree" not in tree_data:
+            return documents
+
+        # Prioritize README first, then core source files
+        paths = [
+            item["path"]
+            for item in tree_data["tree"]
+            if item.get("type") == "blob"
+            and item["path"].lower().endswith(ALLOWED_EXTS)
+            and not any(skip in item["path"].lower() for skip in ("node_modules/", "dist/", "venv/", ".lock"))
+        ]
+        paths.sort(key=lambda p: (0 if "readme" in p.lower() else 1, len(p)))
+        selected = paths[:9]
+
+        async def fetch_file(path: str):
+            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch_used}/{path}"
+            r = await client.get(raw_url)
+            if r.status_code == 200 and r.text.strip():
+                documents.append((path, r.text[:12000]))
+
+        await asyncio.gather(*(fetch_file(p) for p in selected))
+    return documents
+
+async def _extract_sources(source_input: str) -> list[tuple[str, str]]:
+    stripped = source_input.strip()
+    if stripped.startswith("https://github.com/"):
+        repo_docs = await _fetch_github_repo(stripped)
+        if repo_docs:
+            return repo_docs
+
+    if stripped.startswith(("http://", "https://")):
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.get(stripped)
+            extracted = trafilatura.extract(resp.text) or resp.text[:15000]
+            return [(stripped, extracted)]
+
+    return [("candidate_input.md", stripped)]
+
+async def compile_interview_plan(
+    conn: sqlite3.Connection,
+    session_id: str,
+    candidate_name: str,
+    role_title: str,
+    source_input: str,
+) -> InterviewPlan:
+    docs = await _extract_sources(source_input)
+    all_chunks: list[tuple[str, str]] = []
+    for src_file, content in docs:
+        all_chunks.extend(_chunk_text(content, src_file))
+
+    if not all_chunks:
+        all_chunks = [("fallback.txt", f"Candidate {candidate_name} interviewing for {role_title}.")]
+
+    # Compute local ONNX embeddings off the event loop and store in SQLite
+    vectors = await asyncio.to_thread(embed_texts_sync, [c[1] for c in all_chunks])
+    indexed_blocks = []
+
+    for (src_file, chunk_text), vec in zip(all_chunks, vectors):
+        cur = conn.execute(
+            "INSERT INTO chunks (session_id, source_file, content) VALUES (?, ?, ?)",
+            (session_id, src_file, chunk_text),
+        )
+        cid = cur.lastrowid
+        conn.execute(
+            "INSERT INTO chunks_vec (chunk_id, session_id, embedding) VALUES (?, ?, ?)",
+            (cid, session_id, serialize_f32(vec)),
+        )
+        indexed_blocks.append(f"[chunk_id={cid}] {chunk_text}")
+    conn.commit()
+
+    corpus = "\n\n---\n\n".join(indexed_blocks[:35])
+    prompt = f"""You are a senior staff engineer designing a structured 4-question spoken technical interview.
+Candidate: {candidate_name}
+Target Role: {role_title}
+
+SOURCE MATERIAL (with chunk_ids):
+{corpus}
+
+INSTRUCTIONS:
+1. Create exactly 4 high-signal technical questions grounded directly in the candidate's architecture, code decisions, or role requirements.
+2. Keep `core_question` and `followup_probe` natural and concise for spoken audio (max 2 sentences).
+3. Cite the exact `source_chunk_id` integer from the material above for each question.
+"""
+
+    response = await genai_client.aio.models.generate_content(
+        model=settings.planner_model,
+        contents=prompt,
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": InterviewPlan,
+        },
+    )
+    plan = InterviewPlan.model_validate_json(response.text)
+
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, candidate_name, role_title, source_uri, interview_plan_json)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (session_id, candidate_name, role_title, source_input[:250], plan.model_dump_json()),
+    )
+    conn.commit()
+    return plan
+
+```
+
+---
+
+### `src/transcriber.py`
+
+```python
+import asyncio
+from collections import deque
+import io
+import sqlite3
+import wave
+from groq import AsyncGroq
+from loguru import logger
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from src.config import settings
+
+class VADTurnTranscriber(FrameProcessor):
+    """Buffers PCM audio strictly between VAD speech start/stop events and transcribes via Groq Whisper."""
+
+    def __init__(self, session_id: str, db_conn: sqlite3.Connection, state_ref: dict):
+        super().__init__()
+        self.session_id = session_id
+        self.db_conn = db_conn
+        self.state_ref = state_ref
+        self.groq = AsyncGroq(api_key=settings.groq_api_key)
+
+        self.is_speaking = False
+        self.preroll: deque[bytes] = deque(maxlen=15)  # ~300 ms pre-speech buffer (20 ms frames)
+        self.turn_buffer = bytearray()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, UserStartedSpeakingFrame):
+            self.is_speaking = True
+            self.turn_buffer.clear()
+            for pre_chunk in self.preroll:
+                self.turn_buffer.extend(pre_chunk)
+
+        elif isinstance(frame, InputAudioRawFrame):
+            if self.is_speaking:
+                self.turn_buffer.extend(frame.audio)
+            else:
+                self.preroll.append(frame.audio)
+
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            self.is_speaking = False
+            # Minimum 0.4s at 16kHz 16-bit mono = 12,800 bytes (avoids Whisper hallucinations on noise)
+            if len(self.turn_buffer) >= 12800:
+                audio_snapshot = bytes(self.turn_buffer)
+                q_idx = self.state_ref.get("current_q_idx", 0)
+                asyncio.create_task(self._transcribe_and_store(audio_snapshot, q_idx))
+            self.turn_buffer.clear()
+
+        await self.push_frame(frame, direction)
+
+    @staticmethod
+    def _pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> io.BytesIO:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_bytes)
+        buf.seek(0)
+        buf.name = "candidate_turn.wav"
+        return buf
+
+    async def _transcribe_and_store(self, pcm_bytes: bytes, question_idx: int):
+        try:
+            wav_io = self._pcm_to_wav(pcm_bytes)
+            transcript = await self.groq.audio.transcriptions.create(
+                file=wav_io,
+                model=settings.shadow_asr_model,
+                response_format="text",
+            )
+            cleaned = transcript.strip()
+            if cleaned:
+                logger.info(f"[Shadow ASR | Q{question_idx + 1}]: {cleaned}")
+                self.db_conn.execute(
+                    "INSERT INTO turns (session_id, question_idx, speaker, content) VALUES (?, ?, 'candidate', ?)",
+                    (self.session_id, question_idx, cleaned),
+                )
+                self.db_conn.commit()
+        except Exception as exc:
+            logger.warning(f"Shadow ASR turn skipped: {exc}")
+
+```
+
+---
+
+### `src/bot.py`
+
+```python
+import sqlite3
+from loguru import logger
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.pipeline.parallel_pipeline import ParallelPipeline
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.transports.base_transport import TransportParams
+from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+
+from src.config import settings
+from src.db import hybrid_search
+from src.schemas import InterviewPlan
+from src.transcriber import VADTurnTranscriber
+
+def _build_system_instruction(plan: InterviewPlan) -> str:
+    q1 = plan.questions[0]
+    return f"""You are a senior staff engineer conducting a live spoken technical interview with {plan.candidate_name} for the {plan.role_title} position.
+Context summary: {plan.context_summary}
+
+CONVERSATION & STATE RULES:
+1. Speak concisely (1 to 3 sentences per turn). Never read markdown symbols or code brackets aloud.
+2. Ask ONE question at a time and let the candidate finish speaking.
+3. Enforce a STRICT MAX 1 FOLLOW-UP per question:
+   - If the candidate hits the expected concepts, acknowledge briefly and call `advance_question` immediately.
+   - If they miss a key concept, ask the single `followup_probe`.
+   - Whether they succeed or fail on that follow-up (or say "I don't know"), do NOT lecture or probe again—say a neutral bridge ("Fair enough, let's switch gears") and call `advance_question` immediately.
+4. Use `search_codebase` when you want to verify specific implementation details from their repository.
+
+ACTIVE QUESTION 1 OF {len(plan.questions)}:
+- ID: {q1.question_id}
+- Topic: {q1.topic}
+- Question: {q1.core_question}
+- Expected Concepts: {', '.join(q1.expected_concepts)}
+- Max-1 Follow-up Probe: {q1.followup_probe}
+"""
+
+async def run_interview_bot(webrtc_connection, session_id: str, plan: InterviewPlan, db_conn: sqlite3.Connection):
+    fsm_state = {"current_q_idx": 0}
+
+    async def search_codebase(params: FunctionCallParams):
+        query = params.arguments["query"]
+        matches = await hybrid_search(db_conn, session_id, query, top_k=3)
+        await params.result_callback({"matches": matches})
+
+    async def advance_question(params: FunctionCallParams):
+        completed_id = params.arguments.get("completed_question_id", "")
+        outcome = params.arguments.get("outcome", "completed")
+        summary_note = params.arguments.get("summary_note", "")
+
+        idx = fsm_state["current_q_idx"]
+        db_conn.execute(
+            "INSERT INTO turns (session_id, question_idx, speaker, content) VALUES (?, ?, 'fsm_event', ?)",
+            (session_id, idx, f"{completed_id} -> {outcome}: {summary_note}"),
+        )
+        db_conn.commit()
+
+        next_idx = idx + 1
+        fsm_state["current_q_idx"] = next_idx
+
+        if next_idx >= len(plan.questions):
+            logger.info(f"[{session_id}] All questions completed. Concluding interview.")
+            await params.result_callback({
+                "status": "INTERVIEW_COMPLETE",
+                "instruction": "Thank the candidate warmly in 2 sentences and let them know their feedback report is being generated.",
+            })
+            return
+
+        next_q = plan.questions[next_idx]
+        logger.info(f"[{session_id}] Advancing to Q{next_idx + 1}: {next_q.question_id}")
+        await params.result_callback({
+            "status": "NEXT_QUESTION_READY",
+            "question_number": f"{next_idx + 1} of {len(plan.questions)}",
+            "question_id": next_q.question_id,
+            "topic": next_q.topic,
+            "core_question": next_q.core_question,
+            "expected_concepts": next_q.expected_concepts,
+            "followup_probe": next_q.followup_probe,
+        })
+
+    tools = ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name="search_codebase",
+                description="Hybrid BM25 + vector search over the candidate's repository, resume, or job description.",
+                properties={"query": {"type": "string", "description": "Technical term, module, or concept to look up"}},
+                required=["query"],
+            ),
+            FunctionSchema(
+                name="advance_question",
+                description="Record completion of the current question (after answer or max-1 follow-up) and fetch the next question.",
+                properties={
+                    "completed_question_id": {"type": "string"},
+                    "outcome": {"type": "string", "enum": ["strong_pass", "partial_pass", "gap_confirmed"]},
+                    "summary_note": {"type": "string", "description": "1-sentence note on what the candidate covered or missed"},
+                },
+                required=["completed_question_id", "outcome", "summary_note"],
+            ),
+        ]
+    )
+
+    llm = GeminiLiveLLMService(
+        api_key=settings.google_api_key,
+        user_audio_preroll_secs=0.5,
+        tools=tools,
+        settings=GeminiLiveLLMService.Settings(
+            model=settings.actor_model,
+            voice="Charon",
+            system_instruction=_build_system_instruction(plan),
+        ),
+    )
+    llm.register_function("search_codebase", search_codebase, cancel_on_interruption=False)
+    llm.register_function("advance_question", advance_question, cancel_on_interruption=False)
+
+    transport = SmallWebRTCTransport(
+        webrtc_connection=webrtc_connection,
+        params=TransportParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.6)),
+        ),
+    )
+
+    context = LLMContext()
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+    shadow_transcriber = VADTurnTranscriber(session_id=session_id, db_conn=db_conn, state_ref=fsm_state)
+
+    pipeline = Pipeline([
+        transport.input(),
+        ParallelPipeline(
+            [user_aggregator, llm],
+            [shadow_transcriber],
+        ),
+        transport.output(),
+        assistant_aggregator,
+    ])
+
+    task = PipelineTask(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    )
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        await task.queue_frames([
+            LLMMessagesAppendFrame(
+                messages=[{"role": "user", "content": "Greet the candidate briefly and ask Question 1."}],
+                run_llm=True,
+            )
+        ])
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        await task.cancel()
+
+    runner = PipelineRunner()
+    await runner.run(task)
+
+```
+
+---
+
+### `src/evaluator.py`
+
+```python
+import os
+import sqlite3
+from google import genai
+from google.genai.errors import APIError
+from loguru import logger
+from src.config import settings
+from src.schemas import EvaluationReport, InterviewPlan
+
+genai_client = genai.Client(api_key=settings.google_api_key)
+
+async def generate_final_report(
+    db_conn: sqlite3.Connection,
+    session_id: str,
+    plan: InterviewPlan,
+) -> EvaluationReport | None:
+    rows = db_conn.execute(
+        "SELECT question_idx, speaker, content FROM turns WHERE session_id = ? ORDER BY turn_id ASC",
+        (session_id,),
+    ).fetchall()
+
+    if not rows:
+        logger.warning(f"[{session_id}] No transcript turns recorded; skipping evaluation.")
+        return None
+
+    transcript_text = "\n".join(
+        f"[Q{q_idx + 1} | {speaker.upper()}]: {content}" for q_idx, speaker, content in rows
+    )
+
+    chunk_rows = db_conn.execute(
+        "SELECT chunk_id, source_file, content FROM chunks WHERE session_id = ? LIMIT 30",
+        (session_id,),
+    ).fetchall()
+    grounding_corpus = "\n\n".join(
+        f"[chunk_id={cid} | {src}]\n{content}" for cid, src, content in chunk_rows
+    )
+
+    prompt = f"""You are a calibrated hiring committee evaluator scoring a technical interview.
+
+INTERVIEW PLAN & RUBRIC:
+{plan.model_dump_json(indent=2)}
+
+GROUNDING SOURCE CHUNKS:
+{grounding_corpus}
+
+VERBATIM INTERVIEW TRANSCRIPT & FSM EVENTS:
+{transcript_text}
+
+SCORING RULES:
+1. Score each question from 0 to 5 strictly against `expected_concepts`.
+2. Every `evidence_quote` MUST be an exact verbatim substring from a CANDIDATE line in the transcript above (or "No technical response provided" if unanswered).
+3. Cite the valid integer `grounded_chunk_id` from the source chunks above.
+"""
+
+    report: EvaluationReport | None = None
+    for model_name in (settings.grader_model, settings.grader_fallback_model):
+        try:
+            resp = await genai_client.aio.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": EvaluationReport,
+                },
+            )
+            report = EvaluationReport.model_validate_json(resp.text)
+            report.session_id = session_id
+            break
+        except APIError as exc:
+            logger.warning(f"Grader model {model_name} failed ({exc}); trying fallback.")
+
+    if report is None:
+        return None
+
+    os.makedirs(settings.reports_dir, exist_ok=True)
+    json_path = os.path.join(settings.reports_dir, f"{session_id}.json")
+    md_path = os.path.join(settings.reports_dir, f"{session_id}.md")
+
+    with open(json_path, "w", encoding="utf-8") as f:
+        f.write(report.model_dump_json(indent=2))
+
+    md_lines = [
+        f"# Technical Interview Scorecard — {report.candidate_name}",
+        f"- **Role:** {report.role_title}",
+        f"- **Session ID:** `{report.session_id}`",
+        f"- **Overall Score:** **{report.overall_score:.1f} / 5.0** (`{report.hire_recommendation}`)",
+        "",
+        "## Executive Summary",
+        report.executive_summary,
+        "",
+        "## Question-by-Question Breakdown",
+    ]
+    for q in report.question_breakdown:
+        md_lines.extend([
+            f"### {q.topic} (`{q.question_id}`) — {q.score}/5",
+            f"- **Verbatim Evidence:** *\"{q.evidence_quote}\"*",
+            f"- **Grounded Source Chunk:** `chunk_id={q.grounded_chunk_id}`",
+            f"- **Strengths:** {', '.join(q.strengths) or 'None noted'}",
+            f"- **Gaps:** {', '.join(q.gaps) or 'None noted'}",
+            "",
+        ])
+
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(md_lines))
+
+    db_conn.execute("UPDATE sessions SET status = 'completed' WHERE session_id = ?", (session_id,))
+    db_conn.commit()
+    logger.info(f"[{session_id}] Scorecard saved to {md_path}")
+    return report
+
+```
+
+---
+
+### `src/main.py`
+
+```python
+import asyncio
+import uuid
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi.responses import RedirectResponse
+from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
+from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
+
+from src.bot import run_interview_bot
+from src.db import get_db, get_embedder, init_schema
+from src.evaluator import generate_final_report
+from src.preflight import compile_interview_plan
+from src.schemas import InterviewPlan
+
+db_conn = get_db()
+init_schema(db_conn)
+
+active_plans: dict[str, InterviewPlan] = {}
+pcs_map: dict[str, SmallWebRTCConnection] = {}
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Warm up local ONNX embedding model at startup so first search takes <20 ms
+    await asyncio.to_thread(get_embedder)
+    yield
+    for pc in list(pcs_map.values()):
+        await pc.disconnect()
+
+app = FastAPI(title="VoxEval Full-Duplex Technical Interviewer", lifespan=lifespan)
+app.mount("/prebuilt", SmallWebRTCPrebuiltUI)
+
+@app.get("/")
+async def root():
+    return RedirectResponse(url="/prebuilt/")
+
+@app.post("/api/prepare")
+async def prepare_session(candidate_name: str, role_title: str, source_input: str):
+    session_id = str(uuid.uuid4())[:8]
+    plan = await compile_interview_plan(db_conn, session_id, candidate_name, role_title, source_input)
+    active_plans[session_id] = plan
+    return {
+        "session_id": session_id,
+        "candidate_name": plan.candidate_name,
+        "role_title": plan.role_title,
+        "questions": [q.model_dump() for q in plan.questions],
+    }
+
+@app.post("/api/offer")
+async def handle_offer(request: dict, background_tasks: BackgroundTasks):
+    if not active_plans:
+        raise HTTPException(status_code=400, detail="No prepared session found. Call POST /api/prepare first.")
+
+    session_id = request.get("session_id") or list(active_plans.keys())[-1]
+    plan = active_plans[session_id]
+
+    pc_id = request.get("pc_id")
+    if pc_id and pc_id in pcs_map:
+        webrtc_conn = pcs_map[pc_id]
+        await webrtc_conn.renegotiate(
+            sdp=request["sdp"],
+            type=request["type"],
+            restart_pc=request.get("restart_pc", False),
+        )
+        return webrtc_conn.get_answer()
+
+    webrtc_conn = SmallWebRTCConnection(
+        ice_servers=[IceServer(urls="stun:stun.l.google.com:19302")]
+    )
+    await webrtc_conn.initialize(sdp=request["sdp"], type=request["type"])
+    pcs_map[webrtc_conn.pc_id] = webrtc_conn
+
+    @webrtc_conn.event_handler("closed")
+    async def on_closed(connection: SmallWebRTCConnection):
+        pcs_map.pop(connection.pc_id, None)
+        await generate_final_report(db_conn, session_id, plan)
+
+    background_tasks.add_task(run_interview_bot, webrtc_conn, session_id, plan, db_conn)
+    return webrtc_conn.get_answer()
+
+@app.patch("/api/offer")
+async def handle_ice_candidates(request: dict):
+    pc_id = request.get("pc_id")
+    webrtc_conn = pcs_map.get(pc_id)
+    if not webrtc_conn:
+        raise HTTPException(status_code=404, detail="PeerConnection not found")
+
+    for candidate in request.get("candidates", []):
+        await webrtc_conn.add_ice_candidate(candidate)
+    return {"status": "ok"}
+
+@app.get("/api/report/{session_id}")
+async def get_report(session_id: str):
+    report_file = f"reports/{session_id}.json"
+    try:
+        with open(report_file, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Report not ready yet")
+
+```
+
+```
+
+---
+
+# `build.md`
+
+```markdown
+# Linux Build, Verification & Deployment Runbook
+
+## 1. Install Linux System Dependencies (Ubuntu / Debian)
+WebRTC audio encoding (`aiortc`) requires native `libopus` headers on the host OS:
+
+```bash
+sudo apt update && sudo apt install -y \
+    libopus-dev \
+    ffmpeg \
+    sqlite3 \
+    build-essential \
+    curl
+
+# Install uv package manager
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+
+```
+
+---
+
+## 2. Bootstrap Project & Install Python Dependencies
+
+```bash
+mkdir -p voxeval/src voxeval/data voxeval/reports
+cd voxeval
+
+uv init --python 3.12
+
+uv add \
+    "pipecat-ai[webrtc,google,silero]" \
+    pipecat-ai-small-webrtc-prebuilt \
+    fastapi \
+    uvicorn \
+    pydantic \
+    pydantic-settings \
+    httpx \
+    trafilatura \
+    sqlite-vec \
+    fastembed \
+    google-genai \
+    groq \
+    loguru
+
+```
+
+---
+
+## 3. Configure Environment Variables
+
+Create `.env` in the `voxeval/` root:
+
+```env
+GOOGLE_API_KEY="AIzaSy..."
+GROQ_API_KEY="gsk_..."
+
+ACTOR_MODEL="models/gemini-3.8-live"
+PLANNER_MODEL="gemini-3.5-flash-lite"
+GRADER_MODEL="gemini-3.8-flash"
+GRADER_FALLBACK_MODEL="gemma-4-31b-it"
+SHADOW_ASR_MODEL="whisper-large-v3-turbo"
+LOCAL_EMBEDDING_MODEL="BAAI/bge-small-en-v1.5"
+
+```
+
+---
+
+## 4. Pre-Flight Verification Tests (Before Opening Browser)
+
+Run this one-liner to verify SQLite `FTS5` triggers, `sqlite-vec` 384-dim cosine search, and local ONNX `fastembed` inference work cleanly on your Linux machine:
+
+```bash
+uv run python -c '
+from src.db import get_db, init_schema, embed_texts_sync, serialize_f32, hybrid_search_sync
+conn = get_db()
+init_schema(conn)
+vec = embed_texts_sync(["Raft consensus leader election randomized timeout"])[0]
+cur = conn.execute("INSERT INTO chunks (session_id, source_file, content) VALUES (?, ?, ?)",
+                   ("test_sess", "raft.md", "Raft uses randomized election timeouts to prevent split votes."))
+conn.execute("INSERT INTO chunks_vec (chunk_id, session_id, embedding) VALUES (?, ?, ?)",
+             (cur.lastrowid, "test_sess", serialize_f32(vec)))
+conn.commit()
+hits = hybrid_search_sync(conn, "test_sess", "split votes election", top_k=1)
+assert len(hits) == 1 and "Raft" in hits[0]["content"], f"Unexpected result: {hits}"
+conn.execute("DELETE FROM chunks WHERE session_id = ?", ("test_sess",))
+conn.execute("DELETE FROM chunks_vec WHERE session_id = ?", ("test_sess",))
+conn.commit()
+print("Hybrid RAG + FTS5 Triggers + Local ONNX Embeddings: OK")
+'
+
+```
+
+---
+
+## 5. Run the Server & Conduct a Test Interview
+
+### Step 1: Start FastAPI + Pipecat Server
+
+*(Note: First startup downloads `BAAI/bge-small-en-v1.5` (~130 MB) into `~/.cache/fastembed` and caches it permanently).*
+
+```bash
+uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
+
+```
+
+### Step 2: Prepare an Interview Session
+
+In a second terminal, seed a session using either a public GitHub repository URL or raw resume/JD text:
+
+```bash
+curl -X POST "http://localhost:7860/api/prepare" \
+  -G \
+  --data-urlencode "candidate_name=Arka" \
+  --data-urlencode "role_title=AI Systems Engineer" \
+  --data-urlencode "source_input=https://github.com/your-username/your-project"
+
+```
+
+### Step 3: Connect via WebRTC Browser UI
+
+1. Open `http://localhost:7860/prebuilt/` in Chrome or Firefox (`localhost` is treated as a secure WebRTC origin without TLS).
+2. Grant microphone permissions and click **Connect**.
+3. Test conversational barge-in by interrupting the interviewer mid-sentence, test repository grounding by referencing a specific file from your repo, and test the max-1 follow-up pivot by saying *"I'm not sure"* to a probe.
+4. Click **Disconnect** when finished. Within ~3 seconds, inspect your generated scorecard:
+
+```bash
+ls -lh reports/
+cat reports/<session_id>.md
+
+```
+
+---
+
+## 6. Optional: Remote HTTPS Deployment (Caddy Reverse Proxy)
+
+Browsers block `getUserMedia` over plain HTTP on non-localhost IPs. To expose VoxEval over a public domain or Tailscale Funnel:
+
+```bash
+# Using Tailscale Funnel (zero port-forwarding, automatic HTTPS)
+tailscale funnel 7860
+
+# Or using Caddy on a VPS
+sudo apt install -y caddy
+caddy reverse-proxy --from interviewer.yourdomain.com --to localhost:7860
+
+```
+
+```
+
+```
+
+---
+
+# `architecture_update.md` — LangGraph control plane & Langfuse observability
+
+This section supersedes the earlier FSM description in `implementation.md`. It records the
+current architecture after adding structured candidate context, a LangGraph control plane, and
+Langfuse Cloud tracing.
+
+## 1. Updated three-plane architecture
+
+```
+Browser (/setup + /prebuilt/)
+        │  candidate name, role, seniority, resume/JD, focus topics, repo URL
+        ▼
+Pre-Flight Plane (FastAPI + preflight.py)
+        │  chunk → ONNX embeddings → SQLite (FTS5 + sqlite-vec)
+        │  Gemini Flash Lite planner → InterviewPlan(profile, rubric, opening_line)
+        ▼
+LangGraph Interview Control Graph (src/graph/)   ← durable AsyncSqliteSaver checkpointer
+   load_context → select_question → evaluate_answer → generate_followup → decide_transition
+        │  non-blocking tools: search_codebase / get_followup / get_interview_state / advance_question
+        ▼
+Fast Audio Plane (Pipecat + Gemini 3.8 Live + Silero VAD)
+        │  native barge-in; tools call the graph off the audio path
+        ▼
+Shadow ASR (Groq Whisper) → turns table → post-call grader → reports/<session_id>.{json,md}
+```
+
+**Why LangGraph:** the previous FSM lived only in `bot.py` and returned static rubric fields, which
+made follow-ups generic and let the voice actor drift onto unrelated topics. The graph owns the
+interview state (`InterviewState`), persists it per `session_id`, evaluates each answer against
+expected concepts, generates one grounded follow-up from missing concepts + retrieved chunks, and
+decides transitions (`ask_followup`, `redirect`, `advance_ready`, `advance`, `skip`, `conclude`).
+
+**Why Gemini Live stays the voice actor:** replacing Pipecat with a LangGraph voice pipeline would
+add latency and lose native barge-in. LangGraph is invoked only on discrete tool turns, never per
+audio frame.
+
+## 2. Structured candidate context
+
+- `CandidateProfile` in `src/schemas.py`: name, role title, seniority, company, resume text, JD
+  text, focus topics, avoid topics, interviewer persona.
+- `POST /api/prepare` accepts a JSON body (`PrepareRequest`); query parameters remain supported.
+- `GET /setup` serves a form that collects context, calls `/api/prepare`, and stores a
+  `voxeval_session_id` cookie. `POST /start` reads that cookie, so the browser connects to the
+  prepared candidate instead of the most recent session.
+- The planner prompt now includes the profile, focus topics, off-limit topics, and persona, and
+  emits `opening_line`, `evidence_signals`, `followup_strategy`, and `source_chunk_ids`.
+
+## 3. Anti-robotic / anti-drift behavior
+
+- The system instruction names the candidate and role, includes all questions in order, and
+  forbids topic jumps except via `advance_question`.
+- `get_followup` returns one grounded question; nonsense/off-topic answers produce a `REDIRECT`
+  instruction (neutral, once, no scolding, no advance). Two redirects cause a neutral skip.
+- `get_interview_state` lets the actor recover its position instead of inventing a topic.
+
+## 4. Observability
+
+- Local: `events` and `evaluations` tables in SQLite, in-memory counters/histograms,
+  `GET /api/health`, `GET /api/metrics` (Prometheus), `GET /api/events`,
+  `GET /api/sessions`, `GET /api/sessions/{id}/events`, `GET /api/observability/summary`,
+  `GET /api/evaluation/{id}`, and the `/observe` dashboard.
+- Remote: Langfuse Cloud via `langfuse.langchain.CallbackHandler` on graph runs and Pipecat OTEL
+  tracing (`enable_tracing`, `conversation_id`). Domain events and scores are mirrored through
+  `src/langfuse_utils.py`. PII (resume/JD, answers) is redacted by default
+  (`LANGFUSE_REDACT_PII=true`).
+- Configuration: `ENABLE_TRACING`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST`,
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`.
+
+## 5. Evaluation
+
+- `scripts/evaluate.py` + `tests/fixtures/eval_cases.json` form an offline grader harness: it
+  validates schema, verbatim evidence quotes, valid chunk citations, 429 fallback, and degraded
+  output when all graders are unavailable.
+- Per-session signals (rubric coverage, questions advanced, RAG hits/latency, ASR turns, grader
+  attempts/fallbacks, degraded flag, overall score) are stored in `evaluations` and shown in
+  `/observe`.
+
+## 6. Verification files
+
+- `UI_TESTING.md` — manual browser test matrix, failure signatures, automated smoke instructions.
+- `scripts/ui_smoke.py` — agent-browser smoke test with fake-media Chrome.
+- `uv run pytest -q`, `uv run python scripts/verify.py`, `uv run python scripts/evaluate.py`.

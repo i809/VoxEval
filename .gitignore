@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+reports/
+ss/
+opencode_session
+
+src/keys/

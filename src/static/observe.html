@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoxEval · Observe</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #141a22;
+      --border: #24303c;
+      --text: #e6edf3;
+      --muted: #8b98a5;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --info: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text);
+           font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+    header { display: flex; align-items: center; gap: 16px; padding: 14px 22px;
+             border-bottom: 1px solid var(--border); background: #0e141b; }
+    header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+    header a { color: var(--info); text-decoration: none; font-size: 13px; }
+    header .spacer { flex: 1; }
+    button { background: #21262d; color: var(--text); border: 1px solid var(--border);
+             border-radius: 6px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+    button:hover { border-color: var(--info); }
+    .wrap { padding: 18px 22px 40px; max-width: 1500px; margin: 0 auto; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+             gap: 12px; margin-bottom: 22px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+            padding: 14px 16px; }
+    .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase;
+                   letter-spacing: .06em; }
+    .card .value { font-size: 24px; font-weight: 650; margin-top: 4px; }
+    .cols { display: grid; grid-template-columns: 1.1fr 1.4fr 1fr; gap: 16px; }
+    @media (max-width: 1100px) { .cols { grid-template-columns: 1fr; } }
+    section { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+              padding: 14px 16px; min-width: 0; }
+    section h2 { margin: 0 0 12px; font-size: 14px; font-weight: 650; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
+             white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; }
+    tr.sel { background: #1b2530; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: #182029; }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px;
+            background: #21313d; color: var(--info); }
+    .pill.completed { background: #1d3324; color: var(--accent); }
+    .pill.degraded { background: #3a2d12; color: var(--warn); }
+    .events { max-height: 460px; overflow: auto; font-family: ui-monospace, monospace;
+              font-size: 12px; }
+    .ev { padding: 5px 0; border-bottom: 1px solid #1d2731; display: flex; gap: 8px; }
+    .ev time { color: var(--muted); flex: 0 0 70px; }
+    .ev .kind { color: var(--info); flex: 0 0 170px; }
+    .ev .ms { color: var(--warn); margin-left: auto; }
+    .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; font-size: 13px;
+          margin-bottom: 10px; }
+    .kv .k { color: var(--muted); }
+    .q { border-top: 1px solid var(--border); padding: 10px 0; }
+    .q .topic { font-weight: 600; }
+    .q .score { float: right; color: var(--accent); }
+    .q .evidence { color: var(--muted); font-style: italic; margin: 4px 0; }
+    .q .gap { color: var(--warn); font-size: 12px; }
+    .muted { color: var(--muted); }
+    pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; color: var(--muted); }
+    .empty { color: var(--muted); padding: 20px 0; text-align: center; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>VoxEval · Observe</h1>
+  <a href="/prebuilt/">Interviewer UI</a>
+  <a href="/docs">API docs</a>
+  <span class="spacer"></span>
+  <label class="muted"><input type="checkbox" id="auto" checked /> auto-refresh</label>
+  <button id="refresh">Refresh now</button>
+</header>
+<div class="wrap">
+  <div class="cards" id="cards"></div>
+  <div class="cols">
+    <section>
+      <h2>Sessions</h2>
+      <table>
+        <thead><tr><th>Session</th><th>Candidate</th><th>Status</th><th>Score</th></tr></thead>
+        <tbody id="sessions"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Event timeline <span class="muted" id="event-session"></span></h2>
+      <div class="events" id="events"><div class="empty">Select a session</div></div>
+    </section>
+    <section>
+      <h2>Evaluation &amp; scorecard</h2>
+      <div id="detail"><div class="empty">Select a session</div></div>
+    </section>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let selected = null;
+
+async function getJSON(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`${url} -> ${r.status}`);
+  return r.json();
+}
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function fmtMs(v) { return v == null ? '' : `${Number(v).toFixed(0)} ms`; }
+
+async function renderCards() {
+  try {
+    const [s, h] = await Promise.all([getJSON('/api/observability/summary'), getJSON('/api/health')]);
+    const t = s.timings || {};
+    const items = [
+      ['Sessions', s.sessions_total],
+      ['Completed', s.sessions_completed],
+      ['Calls connected', s.calls_connected],
+      ['RAG avg', fmtMs((t['tool_call.search_codebase'] || {}).avg_ms)],
+      ['ASR avg', fmtMs((t['asr_done'] || {}).avg_ms)],
+      ['Errors', s.errors],
+      ['Uptime', `${Math.round(s.uptime_seconds / 60)} min`],
+      ['Health', h.status],
+    ];
+    const cards = $('cards');
+    cards.replaceChildren();
+    for (const [label, value] of items) {
+      const c = el('div', 'card');
+      c.append(el('div', 'label', label), el('div', 'value', String(value ?? '—')));
+      cards.append(c);
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function renderSessions() {
+  try {
+    const rows = await getJSON('/api/sessions');
+    const body = $('sessions');
+    body.replaceChildren();
+    if (!rows.length) {
+      const tr = el('tr'); const td = el('td', 'empty', 'No sessions yet — prepare one or click Connect');
+      td.colSpan = 4; tr.append(td); body.append(tr); return;
+    }
+    if (!selected) selected = rows[0].session_id;
+    for (const row of rows) {
+      const tr = el('tr', row.session_id === selected ? 'sel' : '');
+      tr.append(
+        el('td', '', row.session_id),
+        el('td', '', row.candidate_name),
+      );
+      const st = el('td');
+      st.append(el('span', `pill ${row.status === 'completed' ? 'completed' : ''}`, row.status));
+      tr.append(st);
+      tr.append(el('td', '', row.overall_score == null ? '—' : Number(row.overall_score).toFixed(1)));
+      tr.onclick = () => { selected = row.session_id; renderAll(); };
+      body.append(tr);
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function renderEvents() {
+  if (!selected) return;
+  try {
+    const events = await getJSON(`/api/sessions/${encodeURIComponent(selected)}/events?limit=100`);
+    $('event-session').textContent = `· ${selected}`;
+    const box = $('events');
+    box.replaceChildren();
+    if (!events.length) { box.append(el('div', 'empty', 'No events yet')); return; }
+    for (const e of events) {
+      const line = el('div', 'ev');
+      const time = (e.created_at || '').split(' ')[1]?.slice(0, 8) || '';
+      line.append(el('time', '', time), el('span', 'kind', e.kind));
+      const detail = Object.entries(e.payload || {}).map(([k, v]) => `${k}=${v}`).join(' ');
+      line.append(el('span', 'muted', detail));
+      if (e.duration_ms != null) line.append(el('span', 'ms', fmtMs(e.duration_ms)));
+      box.append(line);
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function renderDetail() {
+  const box = $('detail');
+  if (!selected) { box.replaceChildren(el('div', 'empty', 'Select a session')); return; }
+  try {
+    const [ev, rep] = await Promise.all([
+      getJSON(`/api/evaluation/${encodeURIComponent(selected)}`).catch(() => null),
+      getJSON(`/api/report/${encodeURIComponent(selected)}`).catch(() => null),
+    ]);
+    box.replaceChildren();
+    if (!rep) { box.append(el('div', 'empty', 'Scorecard not ready yet')); return; }
+    box.append(el('div', 'topic', rep.candidate_name));
+    box.append(el('div', 'muted', `${rep.role_title} · overall ${Number(rep.overall_score).toFixed(1)} / 5 · ${rep.hire_recommendation}`));
+    if (ev) {
+      const kv = el('div', 'kv');
+      for (const [k, label] of [['rubric_coverage','Coverage'],['questions_advanced','Questions'],
+                                ['rag_hits','RAG hits'],['asr_turns','ASR turns'],
+                                ['grader_attempts','Grader attempts'],['grader_fallbacks','Fallbacks'],
+                                ['degraded','Degraded']]) {
+        kv.append(el('div', 'k', label), el('div', '', String(ev[k] ?? '—')));
+      }
+      box.append(kv);
+    }
+    box.append(el('div', 'muted', rep.executive_summary));
+    for (const q of rep.question_breakdown || []) {
+      const item = el('div', 'q');
+      item.append(el('span', 'topic', q.topic), el('span', 'score', `${q.score}/5`));
+      item.append(el('div', 'evidence', `“${q.evidence_quote}”`));
+      item.append(el('div', 'muted', `Grounded chunk: ${q.grounded_chunk_id}`));
+      if (q.gaps?.length) item.append(el('div', 'gap', `Gaps: ${q.gaps.join(', ')}`));
+      box.append(item);
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function renderAll() { await Promise.all([renderCards(), renderSessions(), renderEvents(), renderDetail()]); }
+$('refresh').onclick = renderAll;
+setInterval(() => { if ($('auto').checked) renderAll(); }, 3000);
+renderAll();
+</script>
+</body>
+</html>

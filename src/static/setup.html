@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoxEval · Interview Setup</title>
+  <style>
+    :root { --bg:#0b0f14; --panel:#141a22; --border:#24303c; --text:#e6edf3;
+            --muted:#8b98a5; --accent:#3fb950; --info:#58a6ff; --err:#f85149; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text);
+           font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif; }
+    header { padding:16px 24px; border-bottom:1px solid var(--border); background:#0e141b;
+             display:flex; align-items:center; gap:18px; }
+    header h1 { font-size:18px; margin:0; }
+    header a { color:var(--info); text-decoration:none; font-size:13px; }
+    main { max-width:880px; margin:0 auto; padding:26px 20px 60px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px;
+            padding:22px 24px; }
+    h2 { font-size:15px; margin:0 0 6px; }
+    p.hint { color:var(--muted); margin:0 0 20px; font-size:13px; }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    @media (max-width:700px) { .row { grid-template-columns:1fr; } }
+    label { display:block; font-size:12px; color:var(--muted); margin:0 0 5px; }
+    input, textarea, select { width:100%; background:#0d131a; color:var(--text);
+            border:1px solid var(--border); border-radius:6px; padding:9px 11px;
+            font:inherit; margin-bottom:14px; }
+    textarea { min-height:110px; resize:vertical; }
+    input:focus, textarea:focus, select:focus { outline:none; border-color:var(--info); }
+    button { background:var(--accent); color:#07140b; border:0; border-radius:7px;
+             padding:11px 20px; font-weight:650; font-size:14px; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:wait; }
+    .status { margin-top:14px; font-size:13px; color:var(--warn); }
+    .ok { color:var(--accent); }
+  </style>
+</head>
+<body>
+<header>
+  <h1>VoxEval · Interview Setup</h1>
+  <a href="/prebuilt/">Interviewer UI</a>
+  <a href="/observe">Observe</a>
+</header>
+<main>
+  <div class="card">
+    <h2>Who are you interviewing?</h2>
+    <p class="hint">This context is indexed locally and used to build a grounded rubric, a personalized greeting, and topic-specific follow-ups.</p>
+    <form id="form">
+      <div class="row">
+        <div><label>Candidate name</label><input name="candidate_name" placeholder="Arka" required /></div>
+        <div><label>Role title</label><input name="role_title" placeholder="AI Systems Engineer" required /></div>
+        <div><label>Seniority</label><input name="seniority" placeholder="Senior / Staff" /></div>
+        <div><label>Company</label><input name="company" placeholder="Current company" /></div>
+      </div>
+      <label>Interviewer persona</label>
+      <select name="persona">
+        <option value="A warm, senior staff engineer who keeps questions concise and grounded">Warm senior engineer</option>
+        <option value="A rigorous systems interviewer who probes depth without lecturing">Rigorous systems interviewer</option>
+        <option value="A friendly peer engineer having a technical conversation">Friendly peer</option>
+      </select>
+      <label>Focus topics (comma separated)</label>
+      <input name="focus_topics" placeholder="Raft consensus, WAL durability, log compaction" />
+      <label>Off-limit topics (comma separated)</label>
+      <input name="avoid_topics" placeholder="Salary, personal life" />
+      <label>Resume / background (paste text)</label>
+      <textarea name="resume_text" placeholder="Paste the candidate's resume or a short background..."></textarea>
+      <label>Job description (paste text)</label>
+      <textarea name="jd_text" placeholder="Paste the role requirements..."></textarea>
+      <label>GitHub repository URL (optional)</label>
+      <input name="source_input" placeholder="https://github.com/owner/repo" />
+      <button type="submit" id="submit">Prepare interview</button>
+      <div class="status" id="status"></div>
+    </form>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const split = (v) => v.split(',').map(s => s.trim()).filter(Boolean);
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('submit'), status = $('status');
+  const f = new FormData(e.target);
+  btn.disabled = true; status.className = 'status'; status.textContent = 'Compiling rubric and indexing context…';
+  const payload = {
+    candidate_name: f.get('candidate_name'),
+    role_title: f.get('role_title'),
+    seniority: f.get('seniority'),
+    company: f.get('company'),
+    persona: f.get('persona'),
+    focus_topics: split(f.get('focus_topics') || ''),
+    avoid_topics: split(f.get('avoid_topics') || ''),
+    resume_text: f.get('resume_text'),
+    jd_text: f.get('jd_text'),
+    source_input: f.get('source_input'),
+  };
+  try {
+    const r = await fetch('/api/prepare', {
+      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+    });
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+    const data = await r.json();
+    document.cookie = `voxeval_session_id=${encodeURIComponent(data.session_id)}; path=/; max-age=86400`;
+    status.className = 'status ok';
+    status.textContent = `Session ${data.session_id} ready. Opening interviewer…`;
+    setTimeout(() => { location.href = '/prebuilt/'; }, 700);
+  } catch (err) {
+    status.textContent = `Error: ${err.message}`;
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

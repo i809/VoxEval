@@ -1,0 +1,453 @@
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import os
+import time
+import uuid
+from aiortc.sdp import candidate_from_sdp
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
+from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
+
+from src import db
+from src.bot import run_interview_bot
+from src.config import settings
+from src.db import get_db, get_embedder, init_schema, load_session_plan_json_sync
+from src.evaluator import generate_final_report
+from src.langfuse_utils import record_score
+from src.observability import observability
+from src.preflight import compile_interview_plan
+from src.schemas import InterviewPlan, PrepareRequest
+
+db_conn = get_db()
+init_schema(db_conn)
+
+# Used when the prebuilt browser client connects before an explicit /api/prepare call.
+DEFAULT_SOURCE_INPUT = (
+    "Technical interview reference material. Raft consensus elects a leader with randomized "
+    "election timeouts to avoid split votes; each term is monotonically increasing. A write-ahead "
+    "log must fsync entries before acknowledging AppendEntries responses, with batching to bound "
+    "tail latency. Log compaction uses InstallSnapshot RPC and lastIncludedIndex so slow followers "
+    "can catch up without blocking client writes. MVCC keeps snapshots consistent, and eBPF can "
+    "observe system calls without changing the kernel."
+)
+
+active_plans: dict[str, InterviewPlan] = {}
+pcs_map: dict[str, SmallWebRTCConnection] = {}
+bot_done_events: dict[str, asyncio.Event] = {}
+report_started_sessions: set[str] = set()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Warm up local ONNX embedding model at startup so first search takes <20 ms
+    await asyncio.to_thread(get_embedder)
+    yield
+    for pc in list(pcs_map.values()):
+        await pc.disconnect()
+
+
+app = FastAPI(title="VoxEval Full-Duplex Technical Interviewer", lifespan=lifespan)
+app.mount("/prebuilt", SmallWebRTCPrebuiltUI)
+
+
+@app.middleware("http")
+async def redirect_zero_dot_zero_host(request, call_next):
+    """Browsers treat http://0.0.0.0 as insecure and disable WebRTC there.
+
+    The server binds 0.0.0.0, so people naturally paste that address into the
+    browser. Redirect those requests to localhost, which is a secure origin.
+    """
+    host = request.headers.get("host", "")
+    if host.startswith("0.0.0.0"):
+        port = host.split(":", 1)[1] if ":" in host else ""
+        netloc = f"localhost:{port}" if port else "localhost"
+        url = request.url
+        target = f"{url.scheme}://{netloc}{url.path}"
+        if url.query:
+            target += f"?{url.query}"
+        return RedirectResponse(url=target, status_code=307)
+    return await call_next(request)
+
+
+@app.get("/")
+async def root():
+    return RedirectResponse(url="/prebuilt/")
+
+
+@app.post("/api/prepare")
+async def prepare_session(
+    payload: PrepareRequest | None = Body(default=None),
+    candidate_name: str | None = None,
+    role_title: str | None = None,
+    source_input: str | None = None,
+):
+    payload = payload or PrepareRequest()
+    candidate_name = payload.candidate_name or candidate_name or ""
+    role_title = payload.role_title or role_title or ""
+    source_input = payload.source_input or source_input or ""
+    if not candidate_name or not role_title:
+        raise HTTPException(status_code=400, detail="candidate_name and role_title are required")
+
+    session_id = str(uuid.uuid4())[:8]
+    started = time.perf_counter()
+    try:
+        plan = await compile_interview_plan(
+            db_conn,
+            session_id,
+            candidate_name,
+            role_title,
+            source_input,
+            profile=payload.profile,
+            seniority=payload.seniority or "",
+            company=payload.company or "",
+            resume_text=payload.resume_text or "",
+            jd_text=payload.jd_text or "",
+            focus_topics=payload.focus_topics,
+            avoid_topics=payload.avoid_topics,
+            persona=payload.persona or "",
+        )
+    except Exception as exc:
+        await observability.emit(
+            db_conn,
+            session_id,
+            "error",
+            {"stage": "prepare", "message": str(exc)},
+            counter="error.total",
+        )
+        raise
+    duration_ms = (time.perf_counter() - started) * 1000
+    active_plans[session_id] = plan
+    await observability.emit(
+        db_conn,
+        session_id,
+        "session_prepared",
+        {"candidate_name": candidate_name, "role_title": role_title, "questions": len(plan.questions)},
+        duration_ms=duration_ms,
+        counter="session_prepared.total",
+        timing="session_prepared",
+    )
+    return {
+        "session_id": session_id,
+        "candidate_name": plan.candidate_name,
+        "role_title": plan.role_title,
+        "questions": [q.model_dump() for q in plan.questions],
+    }
+
+
+def _resolve_session_plan(session_id: str | None) -> tuple[str, InterviewPlan]:
+    if session_id:
+        plan = active_plans.get(session_id)
+        if plan is not None:
+            return session_id, plan
+        stored_json = load_session_plan_json_sync(db_conn, session_id)
+        if stored_json:
+            plan = InterviewPlan.model_validate_json(stored_json)
+            active_plans[session_id] = plan
+            return session_id, plan
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+
+    if not active_plans:
+        raise HTTPException(
+            status_code=400,
+            detail="No prepared session found. Call POST /api/prepare first.",
+        )
+
+    latest_id = list(active_plans.keys())[-1]
+    return latest_id, active_plans[latest_id]
+
+
+async def _create_webrtc_session(
+    request: dict,
+    background_tasks: BackgroundTasks,
+    session_id_hint: str | None,
+):
+    """Shared WebRTC offer handler used by both the legacy and prebuilt signaling routes."""
+    session_id, plan = _resolve_session_plan(session_id_hint)
+
+    pc_id = request.get("pc_id")
+    if pc_id and pc_id in pcs_map:
+        webrtc_conn = pcs_map[pc_id]
+        await webrtc_conn.renegotiate(
+            sdp=request["sdp"],
+            type=request["type"],
+            restart_pc=request.get("restart_pc", False),
+        )
+        return webrtc_conn.get_answer()
+
+    webrtc_conn = SmallWebRTCConnection(
+        ice_servers=[IceServer(urls="stun:stun.l.google.com:19302")]
+    )
+    started = time.perf_counter()
+    try:
+        await webrtc_conn.initialize(sdp=request["sdp"], type=request["type"])
+    except Exception as exc:
+        await observability.emit(
+            db_conn,
+            session_id,
+            "error",
+            {"stage": "offer", "message": str(exc)},
+            counter="error.total",
+        )
+        raise
+    duration_ms = (time.perf_counter() - started) * 1000
+    pcs_map[webrtc_conn.pc_id] = webrtc_conn
+    await observability.emit(
+        db_conn,
+        session_id,
+        "call_connected",
+        {"pc_id": webrtc_conn.pc_id},
+        duration_ms=duration_ms,
+        counter="call_connected.total",
+        timing="call_connected",
+    )
+
+    done_event = asyncio.Event()
+    bot_done_events[webrtc_conn.pc_id] = done_event
+
+    async def _run_bot_tracked():
+        try:
+            await run_interview_bot(webrtc_conn, session_id, plan, db_conn)
+        finally:
+            done_event.set()
+
+    @webrtc_conn.event_handler("closed")
+    async def on_closed(connection: SmallWebRTCConnection):
+        pcs_map.pop(connection.pc_id, None)
+        event = bot_done_events.pop(connection.pc_id, None)
+        if event is not None:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                pass
+        await observability.emit(
+            db_conn,
+            session_id,
+            "call_closed",
+            {"pc_id": connection.pc_id},
+            counter="call_closed.total",
+        )
+        if session_id not in report_started_sessions:
+            report_started_sessions.add(session_id)
+            started = time.perf_counter()
+            try:
+                report = await generate_final_report(db_conn, session_id, plan)
+            except Exception as exc:
+                await observability.emit(
+                    db_conn,
+                    session_id,
+                    "error",
+                    {"stage": "grader", "message": str(exc)},
+                    counter="error.total",
+                )
+                raise
+            if report is not None:
+                signals = observability.session_signals(db_conn, session_id)
+                signals["overall_score"] = report.overall_score
+                signals["hire_recommendation"] = report.hire_recommendation
+                await asyncio.to_thread(db.save_evaluation_sync, db_conn, signals)
+                await asyncio.to_thread(
+                    record_score, "overall_score", float(report.overall_score), session_id
+                )
+                await asyncio.to_thread(
+                    record_score,
+                    "rubric_coverage",
+                    float(signals.get("rubric_coverage", 0.0)),
+                    session_id,
+                )
+                await observability.emit(
+                    db_conn,
+                    session_id,
+                    "evaluation_saved",
+                    {"overall_score": report.overall_score},
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    counter="evaluation_saved.total",
+                    timing="evaluation_saved",
+                )
+
+    background_tasks.add_task(_run_bot_tracked)
+    return webrtc_conn.get_answer()
+
+
+@app.post("/api/offer")
+async def handle_offer(request: dict, background_tasks: BackgroundTasks):
+    """Legacy signaling route kept for API compatibility and tests."""
+    return await _create_webrtc_session(request, background_tasks, request.get("session_id"))
+
+
+@app.post("/sessions/{session_id}/api/offer")
+async def handle_offer_for_session(
+    session_id: str, request: dict, background_tasks: BackgroundTasks
+):
+    """Offer route used by the prebuilt client after the /start handshake."""
+    return await _create_webrtc_session(request, background_tasks, session_id)
+
+
+async def _add_ice_candidates(request: dict):
+    pc_id = request.get("pc_id")
+    webrtc_conn = pcs_map.get(pc_id)
+    if not webrtc_conn:
+        raise HTTPException(status_code=404, detail="PeerConnection not found")
+
+    for raw in request.get("candidates", []):
+        candidate_sdp = raw.get("candidate") if isinstance(raw, dict) else None
+        if candidate_sdp:
+            candidate = candidate_from_sdp(candidate_sdp)
+            candidate.sdpMid = raw.get("sdp_mid", raw.get("sdpMid"))
+            candidate.sdpMLineIndex = raw.get("sdp_mline_index", raw.get("sdpMLineIndex"))
+        else:
+            candidate = None
+        await webrtc_conn.add_ice_candidate(candidate)
+    return {"status": "ok"}
+
+
+@app.patch("/api/offer")
+async def handle_ice_candidates(request: dict):
+    """Legacy trickle-ICE route kept for API compatibility and tests."""
+    return await _add_ice_candidates(request)
+
+
+@app.patch("/sessions/{session_id}/api/offer")
+async def handle_ice_candidates_for_session(session_id: str, request: dict):
+    """Trickle-ICE route used by the prebuilt client after the /start handshake."""
+    return await _add_ice_candidates(request)
+
+
+@app.post("/start")
+async def start_bot(body: dict, http_request: Request):
+    """Prebuilt-client handshake: reserve a VoxEval session and return its sessionId.
+
+    The prebuilt UI POSTs here with ``{"transport": "webrtc", ...}`` and expects a JSON
+    body containing ``sessionId``; it then sends the SDP offer to
+    ``/sessions/{sessionId}/api/offer``. If no session was prepared yet, a small demo
+    session is compiled so the Connect button works out of the box.
+    """
+    cookie_id = http_request.cookies.get("voxeval_session_id")
+    requested_id = body.get("session_id") or body.get("sessionId") or cookie_id
+    try:
+        session_id, _ = _resolve_session_plan(requested_id)
+    except HTTPException as exc:
+        if exc.status_code != 400 or requested_id:
+            raise
+        session_id = str(uuid.uuid4())[:8]
+        plan = await compile_interview_plan(
+            db_conn,
+            session_id,
+            "Guest Candidate",
+            "Software Engineer",
+            DEFAULT_SOURCE_INPUT,
+        )
+        active_plans[session_id] = plan
+    await observability.emit(
+        db_conn,
+        session_id,
+        "handshake",
+        {"transport": body.get("transport", "webrtc")},
+        counter="handshake.total",
+    )
+    return {"sessionId": session_id}
+
+
+@app.get("/api/report/{session_id}")
+async def get_report(session_id: str):
+    report_file = os.path.join(settings.reports_dir, f"{session_id}.json")
+    try:
+        with open(report_file, "r", encoding="utf-8") as f:
+            return JSONResponse(content=json.load(f))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Report not ready yet")
+
+
+def _rows_as_dicts(cursor) -> list[dict]:
+    columns = [description[0] for description in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+@app.get("/api/health")
+async def health():
+    """Liveness/readiness probe for the server, database, model, and API keys."""
+    try:
+        await asyncio.to_thread(lambda: db_conn.execute("SELECT 1").fetchone())
+        database = "ok"
+    except Exception as exc:
+        database = f"error: {exc}"
+    keys_ok = bool(settings.google_api_key) and bool(settings.groq_api_key)
+    status = "ok" if database == "ok" and keys_ok else "degraded"
+    return {
+        "status": status,
+        "database": database,
+        "embedding_model_loaded": db._embedder is not None,
+        "google_api_key_configured": bool(settings.google_api_key),
+        "groq_api_key_configured": bool(settings.groq_api_key),
+        "uptime_seconds": observability.snapshot()["uptime_seconds"],
+    }
+
+
+@app.get("/api/metrics")
+async def metrics():
+    """Prometheus text exposition (in-memory counters reset on restart)."""
+    text = await asyncio.to_thread(observability.metrics_text, db_conn)
+    return PlainTextResponse(text, media_type="text/plain; version=0.0.4")
+
+
+@app.get("/api/observability/summary")
+async def observability_summary():
+    summary = await asyncio.to_thread(observability.system_summary, db_conn)
+    return JSONResponse(content=summary)
+
+
+@app.get("/api/events")
+async def list_events(session_id: str | None = None, limit: int = 200):
+    events = await asyncio.to_thread(db.load_events_sync, db_conn, session_id, limit)
+    return JSONResponse(content=events)
+
+
+@app.get("/api/sessions")
+async def list_sessions():
+    def query():
+        cursor = db_conn.execute(
+            """
+            SELECT s.session_id, s.candidate_name, s.role_title, s.status, s.created_at,
+                   e.overall_score, e.rubric_coverage, e.degraded
+            FROM sessions s
+            LEFT JOIN evaluations e ON e.session_id = s.session_id
+            ORDER BY s.created_at DESC, s.session_id DESC
+            LIMIT 100
+            """
+        )
+        return _rows_as_dicts(cursor)
+
+    return JSONResponse(content=await asyncio.to_thread(query))
+
+
+@app.get("/api/sessions/{session_id}/events")
+async def session_events(session_id: str, limit: int = 200):
+    events = await asyncio.to_thread(db.load_events_sync, db_conn, session_id, limit)
+    return JSONResponse(content=events)
+
+
+@app.get("/api/evaluation/{session_id}")
+async def get_evaluation(session_id: str):
+    evaluation = await asyncio.to_thread(db.load_evaluation_sync, db_conn, session_id)
+    if evaluation is None:
+        raise HTTPException(status_code=404, detail="Evaluation not ready yet")
+    return JSONResponse(content=evaluation)
+
+
+@app.get("/setup", response_class=HTMLResponse)
+async def setup_page():
+    """Form to supply candidate role, resume/JD, and repo context before connecting."""
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "setup.html"),
+        media_type="text/html",
+    )
+
+
+@app.get("/observe", response_class=HTMLResponse)
+async def observe_dashboard():
+    """Dependency-free live dashboard for sessions, events, metrics, and scorecards."""
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "observe.html"),
+        media_type="text/html",
+    )
