@@ -53,7 +53,7 @@ document, schemas, and the updated architecture section.
 | Runtime / server | Python 3.12, FastAPI, Uvicorn, `uv` |
 | Voice pipeline | Pipecat 1.17 (`webrtc`, `google`, `silero`) |
 | Browser client | `pipecat-ai-small-webrtc-prebuilt` (`/prebuilt/`) |
-| Voice actor | `models/gemini-3.8-live` (speech-to-speech + native tools) |
+| Voice actor | `models/gemini-4-live` (speech-to-speech + native tools) |
 | Local embeddings | `BAAI/bge-small-en-v1.5` via `fastembed` ONNX (CPU, 384-d) |
 | Hybrid retrieval | SQLite 3 (WAL + FTS5 + sqlite-vec), Reciprocal Rank Fusion |
 | Shadow ASR | Groq `whisper-large-v3-turbo` |
@@ -173,8 +173,9 @@ in SQLite and mirrored to Langfuse when tracing is enabled.
 
 To enable tracing, set `ENABLE_TRACING=true` and either `LANGFUSE_PUBLIC_KEY` /
 `LANGFUSE_SECRET_KEY` (or the git-ignored key files). Pipecat spans are exported over OTLP/HTTP to
-`<LANGFUSE_HOST>/api/public/otel/v1/traces`; the Langfuse SDK handles graph spans. Verify export
-by checking that a test span appears in Langfuse within ~30 s.
+`<LANGFUSE_HOST>/api/public/otel/v1/traces`; the Langfuse SDK handles graph spans. A per-session
+root observation stamps `session.id`, so voice and graph spans share one trace and can be filtered
+by session in Langfuse. Verify export by checking that a test span appears within ~30 s.
 
 ## Deployment
 

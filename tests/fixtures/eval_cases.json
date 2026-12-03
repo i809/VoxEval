@@ -170,5 +170,121 @@
     "expect_degraded": true,
     "expect_model_calls": 6,
     "min_overall_score": 0.0
+  },
+  {
+    "name": "rejects_fabricated_evidence",
+    "plan": {
+      "candidate_name": "Arka",
+      "role_title": "AI Systems Engineer",
+      "context_summary": "Built a Raft-backed distributed KV store.",
+      "questions": [
+        {
+          "question_id": "q1_raft",
+          "topic": "Raft Leader Election",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        },
+        {
+          "question_id": "q2_wal",
+          "topic": "Write-Ahead Log",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        },
+        {
+          "question_id": "q3_snapshot",
+          "topic": "Log Compaction",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        }
+      ]
+    },
+    "turns": [
+      {
+        "question_idx": 0,
+        "speaker": "candidate",
+        "content": "We use randomized election timeouts to prevent split votes."
+      }
+    ],
+    "chunks": [
+      {
+        "chunk_id": 1,
+        "source_file": "raft.md",
+        "content": "Raft uses randomized election timeouts to avoid split votes."
+      }
+    ],
+    "grader_behavior": "fabricated_evidence",
+    "expect_model_calls": 1,
+    "expect_validation_failure": true,
+    "expected_failure_contains": "evidence quote is not verbatim"
+  },
+  {
+    "name": "rejects_invalid_chunk_citation",
+    "plan": {
+      "candidate_name": "Arka",
+      "role_title": "AI Systems Engineer",
+      "context_summary": "Built a Raft-backed distributed KV store.",
+      "questions": [
+        {
+          "question_id": "q1_raft",
+          "topic": "Raft Leader Election",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        },
+        {
+          "question_id": "q2_wal",
+          "topic": "Write-Ahead Log",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        },
+        {
+          "question_id": "q3_snapshot",
+          "topic": "Log Compaction",
+          "core_question": "How do you avoid split votes during leader election?",
+          "expected_concepts": [
+            "randomized election timeouts"
+          ],
+          "followup_probe": "What role do terms play?",
+          "source_chunk_id": 1
+        }
+      ]
+    },
+    "turns": [
+      {
+        "question_idx": 0,
+        "speaker": "candidate",
+        "content": "We use randomized election timeouts to prevent split votes."
+      }
+    ],
+    "chunks": [
+      {
+        "chunk_id": 1,
+        "source_file": "raft.md",
+        "content": "Raft uses randomized election timeouts to avoid split votes."
+      }
+    ],
+    "grader_behavior": "invalid_chunk",
+    "expect_model_calls": 1,
+    "expect_validation_failure": true,
+    "expected_failure_contains": "not in source material"
   }
 ]

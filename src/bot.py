@@ -15,12 +15,19 @@ from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_turn_strategies import (
+    UserTurnStrategies,
+    default_user_turn_stop_strategies,
+)
 
 from src.config import settings
 from src.db import hybrid_search, record_turn_sync
@@ -375,12 +382,21 @@ async def run_interview_bot(
     )
 
     # Run Silero VAD upstream of ParallelPipeline so both Live and Shadow ASR receive VAD turn events
+    # VAD marks end-of-speech quickly; Smart Turn then decides whether the candidate
+    # actually finished their thought, so answers aren't clipped mid-sentence.
     vad_processor = VADProcessor(
-        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=1.0))
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
     )
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(
+            user_turn_strategies=UserTurnStrategies(
+                stop=default_user_turn_stop_strategies()
+            )
+        ),
+    )
     shadow_transcriber = VADTurnTranscriber(
         session_id=session_id,
         db_conn=db_conn,

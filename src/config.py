@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     google_api_key: str = ""
     groq_api_key: str = ""
 
-    actor_model: str = "models/gemini-3.8-live"
+    actor_model: str = "models/gemini-4-live"
     planner_model: str = "gemini-3.5-flash-lite"
     grader_model: str = "gemini-3.8-flash"
     grader_fallback_model: str = "gemma-4-31b-it"

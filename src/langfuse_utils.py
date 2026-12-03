@@ -5,7 +5,7 @@ configured, so local development and tests never need a Langfuse account.
 """
 
 import threading
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -73,17 +73,34 @@ def get_client():
     return _client
 
 
+@contextmanager
 def trace_context(session_id: str, tags: list[str] | None = None):
-    """Attach a session id to every span created inside the context (best effort)."""
-    if not tracing_enabled():
-        return nullcontext()
-    try:
-        from langfuse import propagate_attributes
+    """Group every span created inside the context under one Langfuse session trace.
 
-        return propagate_attributes(session_id=session_id, tags=tags or [])
-    except Exception as exc:  # pragma: no cover - depends on external package
-        logger.debug(f"Langfuse trace context skipped: {exc}")
-        return nullcontext()
+    A root observation is opened first so sibling spans from Pipecat, LangGraph, and
+    the callback handler all share one trace; ``propagate_attributes`` then stamps the
+    session id (and tags) onto that root so Langfuse's session filter finds them.
+    """
+    client = get_client()
+    if client is None:
+        yield
+        return
+    label = tags[0] if tags else "session"
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(
+                client.start_as_current_observation(
+                    name=f"voxeval.{label}", as_type="span"
+                )
+            )
+            from langfuse import propagate_attributes
+
+            stack.enter_context(
+                propagate_attributes(session_id=session_id, tags=tags or [])
+            )
+        except Exception as exc:  # pragma: no cover - depends on external package
+            logger.debug(f"Langfuse trace context skipped: {exc}")
+        yield
 
 
 def get_callback_handler():

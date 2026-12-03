@@ -596,6 +596,74 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(loaded["session_id"], "sess_sig")
         self.assertEqual(loaded["overall_score"], 4.0)
 
+    def test_offline_eval_rejects_fabricated_evidence_and_invalid_chunks(self):
+        from src.evaluation import EvalCase, validate_report
+
+        plan = _sample_plan()
+        turns = [
+            {
+                "question_idx": 0,
+                "speaker": "candidate",
+                "content": "We use randomized election timeouts to prevent split votes.",
+            }
+        ]
+        chunks = [
+            {
+                "chunk_id": 1,
+                "source_file": "raft.md",
+                "content": "Raft uses randomized election timeouts to avoid split votes.",
+            }
+        ]
+
+        def report(quote: str, chunk_id: int) -> EvaluationReport:
+            return EvaluationReport(
+                session_id="eval",
+                candidate_name=plan.candidate_name,
+                role_title=plan.role_title,
+                overall_score=5.0,
+                hire_recommendation="STRONG_YES",
+                executive_summary="Strong systems depth.",
+                question_breakdown=[
+                    QuestionScore(
+                        question_id=plan.questions[0].question_id,
+                        topic=plan.questions[0].topic,
+                        score=5,
+                        evidence_quote=quote,
+                        grounded_chunk_id=chunk_id,
+                        strengths=[],
+                        gaps=[],
+                    )
+                ],
+            )
+
+        base = dict(
+            plan=plan,
+            turns=turns,
+            chunks=chunks,
+            expect_model_calls=1,
+            expect_validation_failure=True,
+        )
+        fabricated = EvalCase(
+            name="fabricated", expected_failure_contains="not verbatim", **base
+        )
+        self.assertTrue(
+            validate_report(fabricated, report("invented quote", 1), 1).passed
+        )
+
+        invalid_chunk = EvalCase(
+            name="invalid_chunk",
+            expected_failure_contains="not in source material",
+            **base,
+        )
+        self.assertTrue(
+            validate_report(invalid_chunk, report("randomized election timeouts", 999), 1).passed
+        )
+
+        # A valid report must fail the negative fixture's expectation.
+        self.assertFalse(
+            validate_report(fabricated, report("randomized election timeouts", 1), 1).passed
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

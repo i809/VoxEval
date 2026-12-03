@@ -15,9 +15,13 @@ class EvalCase(BaseModel):
     turns: list[dict[str, Any]] = Field(default_factory=list)
     chunks: list[dict[str, Any]] = Field(default_factory=list)
     grader_behavior: str = "success"  # success | quota_fallback | all_models_down
+    # | fabricated_evidence | invalid_chunk
     expect_degraded: bool = False
     expect_model_calls: int = 1
     min_overall_score: float = 0.0
+    # Negative fixtures assert that the validator rejects an invalid report.
+    expect_validation_failure: bool = False
+    expected_failure_contains: str | None = None
 
 
 class EvalResult(BaseModel):
@@ -70,6 +74,19 @@ def validate_report(case: EvalCase, report: EvaluationReport, model_calls: int) 
             failures.append(
                 f"{item.question_id}: grounded chunk {item.grounded_chunk_id} not in source material"
             )
+
+    if case.expect_validation_failure:
+        expected = case.expected_failure_contains
+        caught = bool(failures) and (
+            expected is None or any(expected in failure for failure in failures)
+        )
+        return EvalResult(
+            name=case.name,
+            passed=caught,
+            failures=[] if caught else failures or ["validator accepted an invalid report"],
+            model_calls=model_calls,
+            overall_score=report.overall_score,
+        )
 
     return EvalResult(
         name=case.name,

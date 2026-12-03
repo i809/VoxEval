@@ -36,7 +36,7 @@
 │            ┌────────────┴────────────┐                             │         │
 │            ▼ (Branch 1: Live)        ▼ (Branch 2: VAD Turn Tap)    │         │
 │  [GeminiLiveLLMService]        [TurnAudioBufferProcessor]          │         │
-│  (models/gemini-3.8-live)            │                             │         │
+│  (models/gemini-4-live)             │                             │         │
 │    │  ▲                              │                             │         │
 │    │  ├── search_codebase() ─────────┼──▶ [Local ONNX + SQLite RRF (<25ms)]  │
 │    │  └── advance_question() ────────┼──▶ [In-Memory FSM & Next Q Rubric]   │
@@ -74,7 +74,7 @@
 | **Runtime & Web Server** | Python 3.12, `FastAPI`, `Uvicorn`, `uv` | Local Linux CPU (~350 MB RAM) | Async HTTP signaling, pre-flight ingestion, and background report generation. |
 | **Voice Pipeline** | `Pipecat` (`pipecat-ai[webrtc,google,silero]`) | Local Linux CPU | Frame-based WebRTC transport, Silero VAD turn boundaries, and Gemini Live lifecycle. |
 | **WebRTC Frontend** | `pipecat-ai-small-webrtc-prebuilt` | Browser (`localhost:7860/prebuilt/`) | Zero-React browser audio client with automatic SDP/ICE negotiation. |
-| **Full-Duplex Voice Actor** | `models/gemini-3.8-live` | Google AI Studio (**Unlimited RPM / Unlimited RPD / 65K TPM**) | Native speech-to-speech conversation, barge-in handling, and non-blocking tool execution. |
+| **Full-Duplex Voice Actor** | `models/gemini-4-live` | Google AI Studio (**Unlimited RPM / Unlimited RPD / 65K TPM**) | Native speech-to-speech conversation, barge-in handling, and non-blocking tool execution. |
 | **Local Embedding Model** | `BAAI/bge-small-en-v1.5` (`fastembed` ONNX) | Local Linux CPU (~130 MB RAM, 384-dim) | Zero-API-cost dense embeddings for pre-flight indexing and <25 ms mid-call RAG queries. |
 | **Hybrid RAG & State DB** | `SQLite 3` (`WAL` + `FTS5` + `sqlite-vec`) | Local Disk (`data/voxeval.db`) | Transactional BM25 + cosine vector store merged via Reciprocal Rank Fusion (RRF). |
 | **Shadow Transcription** | `whisper-large-v3-turbo` | Groq Free Tier (**20 RPM / 7,200 audio sec/hr**) | Transcribes VAD-delimited candidate speech turns for accurate technical verification. |
@@ -202,7 +202,7 @@ class Settings(BaseSettings):
     google_api_key: str
     groq_api_key: str
 
-    actor_model: str = "models/gemini-3.8-live"
+    actor_model: str = "models/gemini-4-live"
     planner_model: str = "gemini-3.5-flash-lite"
     grader_model: str = "gemini-3.8-flash"
     grader_fallback_model: str = "gemma-4-31b-it"
@@ -802,15 +802,23 @@ async def run_interview_bot(webrtc_connection, session_id: str, plan: InterviewP
 
     transport = SmallWebRTCTransport(
         webrtc_connection=webrtc_connection,
-        params=TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.6)),
-        ),
+        params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+    )
+
+    # VAD marks end-of-speech quickly; Smart Turn decides whether the candidate finished.
+    vad_processor = VADProcessor(
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
     )
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(
+            user_turn_strategies=UserTurnStrategies(
+                stop=default_user_turn_stop_strategies()
+            )
+        ),
+    )
     shadow_transcriber = VADTurnTranscriber(session_id=session_id, db_conn=db_conn, state_ref=fsm_state)
 
     pipeline = Pipeline([
@@ -1131,7 +1139,7 @@ Create `.env` in the `voxeval/` root:
 GOOGLE_API_KEY="AIzaSy..."
 GROQ_API_KEY="gsk_..."
 
-ACTOR_MODEL="models/gemini-3.8-live"
+ACTOR_MODEL="models/gemini-4-live"
 PLANNER_MODEL="gemini-3.5-flash-lite"
 GRADER_MODEL="gemini-3.8-flash"
 GRADER_FALLBACK_MODEL="gemma-4-31b-it"
@@ -1248,7 +1256,7 @@ LangGraph Interview Control Graph (src/graph/)   ← durable AsyncSqliteSaver ch
    load_context → select_question → evaluate_answer → generate_followup → decide_transition
         │  non-blocking tools: search_codebase / get_followup / get_interview_state / advance_question
         ▼
-Fast Audio Plane (Pipecat + Gemini 3.8 Live + Silero VAD)
+Fast Audio Plane (Pipecat + Gemini 4 Live + Silero VAD + Smart Turn)
         │  native barge-in; tools call the graph off the audio path
         ▼
 Shadow ASR (Groq Whisper) → turns table → post-call grader → reports/<session_id>.{json,md}
@@ -1300,7 +1308,8 @@ audio frame.
 
 - `scripts/evaluate.py` + `tests/fixtures/eval_cases.json` form an offline grader harness: it
   validates schema, verbatim evidence quotes, valid chunk citations, 429 fallback, and degraded
-  output when all graders are unavailable.
+  output when all graders are unavailable. Negative fixtures (`expect_validation_failure`) assert
+  that the validator rejects fabricated evidence and invalid chunk citations.
 - Per-session signals (rubric coverage, questions advanced, RAG hits/latency, ASR turns, grader
   attempts/fallbacks, degraded flag, overall score) are stored in `evaluations` and shown in
   `/observe`.
@@ -1321,8 +1330,9 @@ audio frame.
   it asks a probe, and the next evaluation returns `advance_ready` without a second probe.
   `advance_question` refuses while a follow-up is pending (`WAIT_FOR_ANSWER`).
 - The system prompt now requires waiting for the candidate's follow-up answer before advancing.
-- Silero VAD `stop_secs` is 1.0 s so thinking pauses do not clip turns; the shadow ASR consumes
-  the same VAD boundaries.
+- Silero VAD `stop_secs` is 0.2 s and `LocalSmartTurnAnalyzerV3` decides whether the candidate
+  actually finished their thought, so thinking pauses are not clipped and turn-end latency stays
+  low. The shadow ASR consumes the same VAD boundaries.
 
 ### 7.2 Grounded, resume-based questions
 - The planner prompt requires real-world scenario questions drawn from the candidate's own
@@ -1347,6 +1357,9 @@ audio frame.
   `<LANGFUSE_HOST>/api/public/otel/v1/traces` (the full trace path; the base URL 404s), with Basic
   auth from the resolved keys and `x-langfuse-ingestion-version: 4`. It is registered once per
   process.
+- `trace_context()` opens a root observation per session and stamps `session.id` with
+  `propagate_attributes`, so Pipecat turn spans and LangGraph node spans share one Langfuse trace
+  and are discoverable with the session filter.
 - New signals: turn end-to-end latency (`graph_evaluation`, `asr_done`), barge-ins
   (`InterruptionFrame` observer), early terminations (closed calls without a completed report),
   follow-up rate, ASR failures with reasons, and

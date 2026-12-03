@@ -60,11 +60,15 @@ commit it.
 ```bash
 # Unit / integration tests (external APIs are mocked)
 uv run pytest -q
-# Expected: 15 passed
+# Expected: 17 passed
 
 # Real local ONNX embeddings + FTS5 triggers + sqlite-vec hybrid RAG
 uv run python scripts/verify.py
 # Expected: OK: local ONNX embeddings + FTS5 triggers + sqlite-vec hybrid RAG verified
+
+# Offline grader evaluation (mocked models; 5 cases incl. negative fixtures)
+uv run python scripts/evaluate.py
+# Expected: Grader eval: 5/5 cases passed
 ```
 
 On the very first run the embedding model (`BAAI/bge-small-en-v1.5`, ~130 MB) downloads into
@@ -204,7 +208,7 @@ uv sync                          # install
 cp .env.example .env             # add API keys
 uv run pytest -q                  # tests
 uv run python scripts/verify.py   # local RAG check
-uv run python scripts/evaluate.py # offline grader eval
+uv run python scripts/evaluate.py # offline grader eval (5 cases incl. negative fixtures)
 uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
 # browser → http://localhost:7860/setup  (candidate context)
 #           http://localhost:7860/prebuilt/ (interview)
@@ -228,6 +232,9 @@ Graph runs are traced with the Langfuse callback; Pipecat turn spans are exporte
 `LANGFUSE_SECRET_KEY` (or the git-ignored key files). No manual `OTEL_EXPORTER_OTLP_*` variables
 are required; set `OTEL_EXPORTER_OTLP_ENDPOINT` only to override the target.
 `LANGFUSE_REDACT_PII=true` (default) keeps resume/JD and answers out of traces.
+
+Each session opens a root observation carrying `session.id`, so Pipecat turn spans and LangGraph
+node spans share one trace; use Langfuse's session filter to review a full interview.
 
 ## Observability dashboard
 

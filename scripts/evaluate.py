@@ -36,6 +36,11 @@ def _mock_report(case: EvalCase) -> EvaluationReport:
     quote = "randomized election timeouts"
     if not any(quote in line for line in candidate_lines):
         quote = "No technical response provided"
+    grounded_chunk_id = case.chunks[0]["chunk_id"]
+    if case.grader_behavior == "fabricated_evidence":
+        quote = "I invented a quote the candidate never said"
+    elif case.grader_behavior == "invalid_chunk":
+        grounded_chunk_id = 999999
     return EvaluationReport(
         session_id="eval",
         candidate_name=case.plan.candidate_name,
@@ -49,7 +54,7 @@ def _mock_report(case: EvalCase) -> EvaluationReport:
                 topic=question.topic,
                 score=5,
                 evidence_quote=quote,
-                grounded_chunk_id=case.chunks[0]["chunk_id"],
+                grounded_chunk_id=grounded_chunk_id,
                 strengths=["Clear explanation"],
                 gaps=[],
             )
