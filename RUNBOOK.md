@@ -60,7 +60,7 @@ commit it.
 ```bash
 # Unit / integration tests (external APIs are mocked)
 uv run pytest -q
-# Expected: 8 passed
+# Expected: 15 passed
 
 # Real local ONNX embeddings + FTS5 triggers + sqlite-vec hybrid RAG
 uv run python scripts/verify.py
@@ -89,33 +89,43 @@ Keep this terminal open. The server auto-creates `data/` and `reports/`.
 
 ---
 
-## 6. Prepare an interview (optional but recommended)
+## 6. Prepare an interview (required)
 
-In a second terminal, ground the interview in a real GitHub repo, web URL, or raw text:
+Open **http://localhost:7860/setup** and fill in:
+
+- candidate name and target role (required),
+- resume — paste text or upload a PDF (selectable text, ≤10 MB; scanned PDFs need OCR first),
+- optional job description and GitHub repository URL,
+- interviewer persona and voice (Charon, Puck, Kore, Fenrir, Aoede, Leda, Orus, Zephyr).
+
+Submitting compiles the rubric, stores the session, and sets the `voxeval_session_id` cookie.
+An interview cannot start without this step: `/start` returns `403` and `/` redirects to `/setup`.
+
+For scripting, the same preparation is available over JSON:
 
 ```bash
 curl -X POST "http://localhost:7860/api/prepare" \
-  -G \
-  --data-urlencode "candidate_name=Arka" \
-  --data-urlencode "role_title=AI Systems Engineer" \
-  --data-urlencode "source_input=https://github.com/owner/repo"
+  -H "Content-Type: application/json" \
+  -d '{
+    "candidate_name": "Nina Patel",
+    "role_title": "Senior Backend Engineer",
+    "resume_text": "Built a Raft-backed KV store in Rust...",
+    "profile": {"voice": "Aoede"}
+  }'
 ```
 
 The response contains a `session_id` and the four generated questions. Save the `session_id` —
 you will need it to fetch the scorecard.
 
-If you skip this step and click **Connect** directly, VoxEval compiles a small built-in demo
-session automatically, so the UI still works end to end.
-
 ---
 
 ## 7. Conduct the interview in the browser
 
-1. Open **http://localhost:7860/prebuilt/** in Chrome or Firefox — use `localhost`, **not**
-   `0.0.0.0`. Browsers treat `http://0.0.0.0` as insecure and disable WebRTC there, which shows
-   a black page with a spinner. The server now redirects `0.0.0.0` to `localhost` automatically,
-   but typing `localhost` directly is the most reliable path. `localhost` is a secure WebRTC
-   origin, so no HTTPS is needed locally.
+1. Complete `/setup` first, then open **http://localhost:7860/prebuilt/** in Chrome or Firefox —
+   use `localhost`, **not** `0.0.0.0`. Browsers treat `http://0.0.0.0` as insecure and disable
+   WebRTC there, which shows a black page with a spinner. The server redirects `0.0.0.0` to
+   `localhost` automatically, but typing `localhost` directly is the most reliable path.
+   `localhost` is a secure WebRTC origin, so no HTTPS is needed locally.
 2. Allow microphone access when prompted.
 3. Click **Connect**. The button changes to **Connecting...** while WebRTC and Gemini Live
    negotiate, then to **Disconnect**, and the interviewer greets you and asks Question 1.
@@ -154,9 +164,11 @@ generated locally from the recorded FSM outcomes so a report is always produced.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Redirect to `/prebuilt/` |
-| `POST` | `/api/prepare` | Ingest `candidate_name`, `role_title`, `source_input` |
-| `POST` | `/start` | Prebuilt-client handshake → `{"sessionId": "..."}` |
+| `GET` | `/` | Redirect to `/setup` (no session) or `/prebuilt/` (prepared) |
+| `GET` | `/setup` | Candidate/job/voice form with PDF upload |
+| `POST` | `/api/upload` | Extract text from a PDF resume |
+| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo + `profile.voice` |
+| `POST` | `/start` | Prebuilt-client handshake (requires prepared session) |
 | `POST` | `/sessions/{session_id}/api/offer` | Prebuilt WebRTC SDP offer |
 | `PATCH` | `/sessions/{session_id}/api/offer` | Prebuilt trickle ICE |
 | `POST` | `/api/offer` | Legacy signaling route |
@@ -172,7 +184,9 @@ Interactive API docs: **http://localhost:7860/docs**
 | Symptom | Fix |
 | --- | --- |
 | Black page with a spinner at `0.0.0.0:7860/prebuilt/` | `0.0.0.0` is an insecure origin, so the browser disables WebRTC and the UI cannot initialize. Use `http://localhost:7860/prebuilt/`; the server also redirects `0.0.0.0` requests to `localhost` automatically. |
+| Browser stuck on **Connecting...** and console shows `POST /start 403` | No prepared session. Open `/setup` (or call `/api/prepare`) and submit before clicking **Connect**. |
 | Browser stuck on **Connecting...** and console shows `POST /start 404` | You are running an outdated backend. Restart the server with the current code; `/start` and `/sessions/{id}/api/offer` are required by the prebuilt UI. |
+| PDF upload says "No selectable text found" | The PDF is scanned images. OCR it first (e.g. `ocrmypdf in.pdf out.pdf`) or paste the resume text. |
 | `NotAllowedError: Permission denied` on the microphone | Allow microphone access for `localhost` in your browser's site settings, then reload. |
 | `No module named src` when running a script directly | Run from the project root, or use `uv run python scripts/verify.py` (the script fixes its own `sys.path`). |
 | `GOOGLE_API_KEY is not configured` | Fill in `.env` and restart the server. |
@@ -209,6 +223,15 @@ LANGFUSE_SECRET_KEY="sk-lf-..."
 LANGFUSE_HOST="https://cloud.langfuse.com"
 ```
 
-Graph runs are traced with the Langfuse callback; Pipecat turn spans use OTEL. Set
-`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_HEADERS` per Langfuse's Pipecat guide for
-full voice traces. `LANGFUSE_REDACT_PII=true` (default) keeps resume/JD and answers out of traces.
+Graph runs are traced with the Langfuse callback; Pipecat turn spans are exported over OTLP/HTTP to
+`<LANGFUSE_HOST>/api/public/otel/v1/traces` using the resolved `LANGFUSE_PUBLIC_KEY` /
+`LANGFUSE_SECRET_KEY` (or the git-ignored key files). No manual `OTEL_EXPORTER_OTLP_*` variables
+are required; set `OTEL_EXPORTER_OTLP_ENDPOINT` only to override the target.
+`LANGFUSE_REDACT_PII=true` (default) keeps resume/JD and answers out of traces.
+
+## Observability dashboard
+
+Open **http://localhost:7860/observe** for live counters and per-session quality signals:
+turn end-to-end latency, barge-ins, early terminations, follow-up rate, ASR failures, rubric
+coverage, grader fallbacks, degraded-report rate, and evidence-grounded rate (fraction of
+scorecard quotes found verbatim in the candidate transcript).

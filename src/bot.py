@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import sqlite3
 import time
@@ -7,11 +8,12 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.frames.frames import InterruptionFrame, LLMMessagesAppendFrame
 from pipecat.pipeline.parallel_pipeline import ParallelPipeline
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.audio.vad_processor import VADProcessor
@@ -23,9 +25,51 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from src.config import settings
 from src.db import hybrid_search, record_turn_sync
 from src.graph.build import run_graph
+from src.langfuse_utils import get_credentials, trace_context
 from src.observability import observability
 from src.schemas import InterviewPlan
 from src.transcriber import VADTurnTranscriber
+
+_TRACING_SET_UP = False
+
+
+def _build_otlp_exporter():
+    """Build the Langfuse OTLP/HTTP span exporter (full trace path, not just base URL)."""
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    public, secret = get_credentials()
+    endpoint = settings.otel_exporter_otlp_endpoint or (
+        f"{settings.langfuse_host.rstrip('/')}/api/public/otel/v1/traces"
+    )
+    token = base64.b64encode(f"{public}:{secret}".encode()).decode()
+    return OTLPSpanExporter(
+        endpoint=endpoint,
+        headers={
+            "Authorization": f"Basic {token}",
+            "x-langfuse-ingestion-version": "4",
+        },
+        timeout=30,
+    )
+
+
+class _SignalObserver(FrameProcessor):
+    """Counts real barge-in events without touching audio handling."""
+
+    def __init__(self, session_id: str, db_conn):
+        super().__init__()
+        self.session_id = session_id
+        self.db_conn = db_conn
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InterruptionFrame):
+            await observability.emit(
+                self.db_conn,
+                self.session_id,
+                "barge_in",
+                counter="barge_in.total",
+            )
+        await self.push_frame(frame, direction)
 
 
 def _build_system_instruction(plan: InterviewPlan) -> str:
@@ -58,17 +102,20 @@ CANDIDATE CONTEXT: {background}
 FOCUS TOPICS (in order): {topics}
 DO NOT ASK ABOUT: {avoid}
 
-STYLE: Warm, concise, and human. One to three sentences per turn. Never read brackets, markdown, or JSON aloud. Acknowledge answers naturally before moving on.
+STYLE: Warm, concise, and human. Speak only English, always. Two to four sentences per turn; leave a brief natural pause before moving on. Never read brackets, markdown, or JSON aloud. Acknowledge answers naturally before moving on.
 
 TOPIC DISCIPLINE: Stay strictly on the active question. Never jump to an unrelated topic. Only change topics when `advance_question` returns the next question. If you lose your place, call `get_interview_state`.
 
-OPENING — use this once, verbatim, as your greeting: {opening}
+OPENING (already delivered when the call connects; do not repeat it): {opening}
 
 TOOL RULES:
-1. Before asking any follow-up, call `get_followup` with the candidate's answer. Ask the follow-up it returns; do not invent generic probes.
-2. If `get_followup` returns status REDIRECT, say its instruction once, neutrally. Do not scold, do not apologize, and do NOT call `advance_question` for a nonsense or off-topic answer.
-3. Maximum one follow-up per question. After it, call `advance_question`.
-4. Call `search_codebase` when you need to verify a specific implementation detail from the candidate's repository.
+1. After the candidate finishes answering, call `get_followup` with their answer. Ask the follow-up it returns; never invent a generic probe.
+2. If `get_followup` returns status NO_ANSWER, say you didn't quite catch that and repeat the current question once, warmly.
+3. If it returns status ASK_FOLLOWUP, ask that one follow-up and then WAIT for the candidate to answer it.
+4. If it returns status REDIRECT, say its instruction once, neutrally. Do not scold, do not apologize, and do NOT call `advance_question` for a nonsense or off-topic answer.
+5. If it returns status ADVANCE_READY, briefly acknowledge the answer, pause, then call `advance_question`.
+6. Maximum one follow-up per question. After asking it, never advance or ask another question until the candidate has answered. `advance_question` will refuse while a follow-up is pending.
+7. Call `search_codebase` when you need to verify a specific implementation detail from the candidate's repository.
 
 ALL QUESTIONS (ask only the active one):
 {question_lines}
@@ -91,7 +138,16 @@ async def run_interview_bot(
     if not settings.google_api_key:
         raise ValueError("GOOGLE_API_KEY is not configured in the environment or .env")
 
-    fsm_state = {"current_q_idx": 0}
+    # Mirror of graph state; the graph checkpoint is the source of truth.
+    fsm_state = {"current_q_idx": 0, "awaiting_followup": False}
+
+    def _graph_payload(**extra) -> dict:
+        return {
+            "plan": plan.model_dump(),
+            "question_idx": fsm_state["current_q_idx"],
+            "awaiting_followup": fsm_state["awaiting_followup"],
+            **extra,
+        }
 
     async def search_codebase(params: FunctionCallParams):
         query = params.arguments["query"]
@@ -126,16 +182,32 @@ async def run_interview_bot(
             )
             answer = rows[0][0] if rows else ""
 
-        query = params.arguments.get("query") or plan.questions[idx].core_question
+        if not answer:
+            # No candidate audio/text was captured — ask them to repeat, never score silence.
+            await params.result_callback(
+                {
+                    "status": "NO_ANSWER",
+                    "instruction": (
+                        "Say you didn't quite catch that, then repeat the current question "
+                        "once in a friendly tone."
+                    ),
+                    "current_question": plan.questions[idx].core_question,
+                }
+            )
+            return
+
+        query = params.arguments.get("query") or answer or plan.questions[idx].core_question
+        started = time.perf_counter()
         chunks = await hybrid_search(db_conn, session_id, query, top_k=3)
         result = await run_graph(
             session_id,
             "evaluate",
-            question_idx=idx,
-            answer=answer,
-            chunks=chunks,
+            **_graph_payload(answer=answer, chunks=chunks),
         )
+        fsm_state["awaiting_followup"] = bool(result.get("awaiting_followup", False))
         decision = result.get("decision", "")
+        if decision == "followup":
+            observability.incr("followup.total")
         response = result.get("response") or {}
         evaluation = result.get("evaluation") or {}
         await observability.emit(
@@ -147,7 +219,9 @@ async def run_interview_bot(
                 "score": evaluation.get("score"),
                 "off_topic": bool(evaluation.get("off_topic")),
             },
+            duration_ms=(time.perf_counter() - started) * 1000,
             counter="graph_evaluation.total",
+            timing="graph_evaluation",
         )
         await params.result_callback(
             {
@@ -173,11 +247,22 @@ async def run_interview_bot(
         )
 
     async def advance_question(params: FunctionCallParams):
+        if fsm_state["awaiting_followup"]:
+            await params.result_callback({
+                "status": "WAIT_FOR_ANSWER",
+                "instruction": "Wait for the candidate to finish answering the follow-up before advancing.",
+            })
+            return
+
         completed_id = params.arguments.get("completed_question_id", "")
         outcome = params.arguments.get("outcome", "completed")
         summary_note = params.arguments.get("summary_note", "")
-
         idx = fsm_state["current_q_idx"]
+
+        result = await run_graph(session_id, "advance", **_graph_payload())
+        fsm_state["current_q_idx"] = int(result.get("question_idx", idx + 1))
+        response = result.get("response") or {}
+
         await asyncio.to_thread(
             record_turn_sync,
             db_conn,
@@ -193,29 +278,8 @@ async def run_interview_bot(
             {"question_id": completed_id, "outcome": outcome, "question_idx": idx},
             counter="question_advanced.total",
         )
-
-        next_idx = idx + 1
-        fsm_state["current_q_idx"] = next_idx
-
-        if next_idx >= len(plan.questions):
-            logger.info(f"[{session_id}] All questions completed. Concluding interview.")
-            await params.result_callback({
-                "status": "INTERVIEW_COMPLETE",
-                "instruction": "Thank the candidate warmly in 2 sentences and let them know their feedback report is being generated.",
-            })
-            return
-
-        next_q = plan.questions[next_idx]
-        logger.info(f"[{session_id}] Advancing to Q{next_idx + 1}: {next_q.question_id}")
-        await params.result_callback({
-            "status": "NEXT_QUESTION_READY",
-            "question_number": f"{next_idx + 1} of {len(plan.questions)}",
-            "question_id": next_q.question_id,
-            "topic": next_q.topic,
-            "core_question": next_q.core_question,
-            "expected_concepts": next_q.expected_concepts,
-            "followup_probe": next_q.followup_probe,
-        })
+        logger.info(f"[{session_id}] Graph advanced to question index {fsm_state['current_q_idx']}")
+        await params.result_callback(response)
 
     tools = ToolsSchema(
         standard_tools=[
@@ -276,7 +340,8 @@ async def run_interview_bot(
         tools=tools,
         settings=GeminiLiveLLMService.Settings(
             model=settings.actor_model,
-            voice="Charon",
+            voice=(plan.profile.voice if plan.profile and plan.profile.voice else "Charon"),
+            language="en-US",
             system_instruction=_build_system_instruction(plan),
         ),
     )
@@ -285,11 +350,19 @@ async def run_interview_bot(
     llm.register_function("get_interview_state", get_interview_state, cancel_on_interruption=False)
     llm.register_function("advance_question", advance_question, cancel_on_interruption=False)
 
-    if settings.enable_tracing:
+    global _TRACING_SET_UP
+    if settings.enable_tracing and not _TRACING_SET_UP:
         try:
             from pipecat.utils.tracing.setup import setup_tracing
 
-            setup_tracing(service_name="voxeval", console_export=bool(os.getenv("OTEL_CONSOLE_EXPORT")))
+            exporter = _build_otlp_exporter()
+            setup_tracing(
+                service_name="voxeval",
+                exporter=exporter,
+                console_export=bool(os.getenv("OTEL_CONSOLE_EXPORT")),
+            )
+            _TRACING_SET_UP = True
+            logger.info(f"Pipecat OTEL tracing enabled -> {exporter._endpoint}")
         except Exception as exc:  # pragma: no cover - depends on external package
             logger.warning(f"Pipecat tracing setup skipped: {exc}")
 
@@ -303,7 +376,7 @@ async def run_interview_bot(
 
     # Run Silero VAD upstream of ParallelPipeline so both Live and Shadow ASR receive VAD turn events
     vad_processor = VADProcessor(
-        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.6))
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=1.0))
     )
 
     context = LLMContext()
@@ -317,6 +390,7 @@ async def run_interview_bot(
     pipeline = Pipeline([
         transport.input(),
         vad_processor,
+        _SignalObserver(session_id, db_conn),
         ParallelPipeline(
             [user_aggregator, llm],
             [shadow_transcriber],
@@ -334,10 +408,15 @@ async def run_interview_bot(
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        opening = plan.opening_line or "Greet the candidate warmly by name and ask Question 1."
+        synced = await run_graph(session_id, "select", plan=plan.model_dump())
+        fsm_state["current_q_idx"] = int(synced.get("question_idx", 0))
+        opening = plan.opening_line or f"Hi {plan.candidate_name}, thanks for joining."
+        first_question = plan.questions[0].core_question if plan.questions else ""
+        # Give the actor the exact spoken turn so it never reads meta-instructions aloud.
+        spoken_opening = f"{opening} {first_question}".strip()
         await task.queue_frames([
             LLMMessagesAppendFrame(
-                messages=[{"role": "user", "content": f"{opening} Then ask Question 1."}],
+                messages=[{"role": "user", "content": spoken_opening}],
                 run_llm=True,
             )
         ])
@@ -348,6 +427,7 @@ async def run_interview_bot(
 
     runner = PipelineRunner()
     try:
-        await runner.run(task)
+        with trace_context(session_id, tags=["voice"]):
+            await runner.run(task)
     finally:
         await shadow_transcriber.flush()

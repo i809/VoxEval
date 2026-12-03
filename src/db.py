@@ -136,6 +136,18 @@ def init_schema(conn: sqlite3.Connection) -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        # Additive migration for installations created before the quality signals existed.
+        for column, declaration in (
+            ("followups_asked", "INTEGER NOT NULL DEFAULT 0"),
+            ("barge_ins", "INTEGER NOT NULL DEFAULT 0"),
+            ("asr_failures", "INTEGER NOT NULL DEFAULT 0"),
+            ("avg_turn_e2e_ms", "REAL NOT NULL DEFAULT 0.0"),
+            ("evidence_grounded_rate", "REAL NOT NULL DEFAULT 0.0"),
+        ):
+            try:
+                conn.execute(f"ALTER TABLE evaluations ADD COLUMN {column} {declaration}")
+            except sqlite3.OperationalError:
+                pass
         conn.commit()
 
 
@@ -343,6 +355,11 @@ def save_evaluation_sync(conn: sqlite3.Connection, evaluation: dict) -> None:
         "degraded",
         "overall_score",
         "hire_recommendation",
+        "followups_asked",
+        "barge_ins",
+        "asr_failures",
+        "avg_turn_e2e_ms",
+        "evidence_grounded_rate",
     ]
     with _db_lock:
         conn.execute(
@@ -356,7 +373,9 @@ def save_evaluation_sync(conn: sqlite3.Connection, evaluation: dict) -> None:
 def load_evaluation_sync(conn: sqlite3.Connection, session_id: str) -> dict | None:
     """Fetch the per-session evaluation signals."""
     with _db_lock:
-        row = conn.execute(
+        cursor = conn.execute(
             "SELECT * FROM evaluations WHERE session_id = ?", (session_id,)
-        ).fetchone()
-    return dict(row) if row else None
+        )
+        row = cursor.fetchone()
+        columns = [description[0] for description in cursor.description]
+    return dict(zip(columns, row)) if row else None

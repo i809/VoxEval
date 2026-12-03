@@ -129,7 +129,21 @@ class Observability:
                 total_questions = 0
 
         degraded = any(e["kind"] == "degraded_report" for e in events)
+        followups = sum(
+            1
+            for e in events
+            if e["kind"] == "graph_evaluation"
+            and (e.get("payload") or {}).get("decision") == "followup"
+        )
+        barge_ins = sum(1 for e in events if e["kind"] == "barge_in")
+        asr_failures = sum(1 for e in events if e["kind"] == "asr_failed")
+        turn_latencies = [
+            e["duration_ms"]
+            for e in events
+            if e["kind"] in ("asr_done", "graph_evaluation") and e.get("duration_ms") is not None
+        ]
         return {
+            "session_id": session_id,
             "questions_advanced": len(advanced),
             "rubric_coverage": round(len(advanced) / total_questions, 2) if total_questions else 0.0,
             "tool_calls": len(rag),
@@ -144,6 +158,11 @@ class Observability:
                 if (e.get("payload") or {}).get("model") == settings.grader_fallback_model
             ),
             "degraded": int(degraded),
+            "followups_asked": followups,
+            "barge_ins": barge_ins,
+            "asr_failures": asr_failures,
+            "avg_turn_e2e_ms": avg(turn_latencies),
+            "evidence_grounded_rate": 0.0,
         }
 
     def system_summary(self, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -161,12 +180,20 @@ class Observability:
         ).fetchone()[0]
         events_total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         evaluations = conn.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0]
+        early_terminations = conn.execute(
+            """
+            SELECT COUNT(DISTINCT e.session_id) FROM events e
+            JOIN sessions s ON s.session_id = e.session_id
+            WHERE e.kind = 'call_closed' AND s.status != 'completed'
+            """
+        ).fetchone()[0]
         grader_attempts = scalar("grader_attempt.total") or scalar("grader_attempts_total")
 
         return {
             "uptime_seconds": snapshot["uptime_seconds"],
             "sessions_total": sessions,
             "sessions_completed": completed,
+            "early_terminations": early_terminations,
             "calls_connected": scalar("call_connected.total"),
             "calls_closed": scalar("call_closed.total"),
             "events_total": events_total,
@@ -175,6 +202,9 @@ class Observability:
             "asr_turns": scalar("asr_done.total"),
             "grader_attempts": grader_attempts,
             "errors": scalar("error.total"),
+            "barge_ins": scalar("barge_in.total"),
+            "asr_failures": scalar("asr_failed.total"),
+            "followups_asked": scalar("followup.total"),
             "timings": snapshot["timings"],
         }
 

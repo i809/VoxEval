@@ -12,7 +12,15 @@ from src.config import settings
 from src.schemas import AnswerEvaluation, InterviewPlan
 
 
-def _load_plan(session_id: str) -> InterviewPlan | None:
+def _load_plan(state: dict) -> InterviewPlan | None:
+    """Prefer the plan supplied by the caller; fall back to the session row."""
+    supplied = state.get("plan")
+    if supplied:
+        try:
+            return InterviewPlan.model_validate(supplied)
+        except Exception as exc:
+            logger.warning(f"Invalid supplied plan: {exc}")
+    session_id = state.get("session_id", "")
     conn = db.get_db()
     try:
         raw = db.load_session_plan_json_sync(conn, session_id)
@@ -57,7 +65,7 @@ def _heuristic_evaluation(answer: str, question) -> AnswerEvaluation:
 
 
 def load_context(state: dict) -> dict:
-    plan = _load_plan(state.get("session_id", ""))
+    plan = _load_plan(state)
     return {
         "plan": plan.model_dump() if plan else {},
         "profile": plan.profile.model_dump() if plan and plan.profile else {},
@@ -65,7 +73,7 @@ def load_context(state: dict) -> dict:
 
 
 def select_question(state: dict) -> dict:
-    plan = _load_plan(state.get("session_id", ""))
+    plan = _load_plan(state)
     idx = state.get("question_idx", 0)
     if not plan or not plan.questions:
         return {"response": {"status": "NO_PLAN"}}
@@ -88,7 +96,7 @@ def select_question(state: dict) -> dict:
 async def evaluate_answer(state: dict) -> dict:
     if state.get("phase") != "evaluate":
         return {}
-    plan = _load_plan(state.get("session_id", ""))
+    plan = _load_plan(state)
     idx = state.get("question_idx", 0)
     question = plan.questions[min(idx, len(plan.questions) - 1)] if plan and plan.questions else None
     answer = (state.get("answer") or "").strip()
@@ -128,12 +136,15 @@ async def generate_followup(state: dict) -> dict:
     if state.get("phase") != "evaluate":
         return {}
     evaluation = state.get("evaluation") or {}
+    # No probe when the answer already suffices or a probe was just answered.
+    if state.get("awaiting_followup") or evaluation.get("score", 0) >= 4:
+        return {"followup": ""}
     if evaluation.get("off_topic"):
         return {"followup": ""}
     missing = evaluation.get("concepts_missing") or []
     if not missing:
         return {"followup": ""}
-    plan = _load_plan(state.get("session_id", ""))
+    plan = _load_plan(state)
     idx = state.get("question_idx", 0)
     question = plan.questions[min(idx, len(plan.questions) - 1)] if plan and plan.questions else None
     if question is None:
@@ -142,14 +153,17 @@ async def generate_followup(state: dict) -> dict:
     chunks = state.get("chunks") or []
     grounding = "\n".join(str(c.get("content", ""))[:400] for c in chunks[:3])
     answer = (state.get("answer") or "").strip()
+    last_sentence = answer.rstrip(".!?").split(". ")[-1].strip() if answer else ""
     prompt = (
-        "Ask exactly ONE short spoken follow-up question (max 2 sentences). "
-        "Use the candidate's own words and the grounding material. Do not lecture or scold.\n"
+        "In English only, ask exactly ONE spoken follow-up question (max 2 sentences) about the "
+        "single most important missing concept. Quote or closely reference the candidate's last "
+        "sentence so the question clearly follows what they said. Be specific and practical; "
+        "never lecture, scold, or change topic. Return only the question text.\n"
         f"Topic: {question.topic}\n"
         f"Missing concepts: {', '.join(missing)}\n"
+        f"Candidate's last sentence: {last_sentence}\n"
         f"Candidate answer: {answer}\n"
-        f"Grounding: {grounding}\n"
-        "Return only the question text."
+        f"Grounding from their material: {grounding}\n"
     )
     llm = _llm()
     if llm is not None:
@@ -167,12 +181,12 @@ async def generate_followup(state: dict) -> dict:
                 return {"followup": text}
         except Exception as exc:
             logger.warning(f"LangGraph follow-up LLM failed: {exc}")
-    return {"followup": question.followup_probe}
+    return {"followup": f"When you said that, what did you mean by {missing[0]} in your implementation?"}
 
 
 def decide_transition(state: dict) -> dict:
     phase = state.get("phase", "")
-    plan = _load_plan(state.get("session_id", ""))
+    plan = _load_plan(state)
     idx = state.get("question_idx", 0)
     total = len(plan.questions) if plan and plan.questions else 0
 
@@ -186,7 +200,6 @@ def decide_transition(state: dict) -> dict:
                     "status": "INTERVIEW_COMPLETE",
                     "instruction": "Thank the candidate warmly in 2 sentences and say the report is being generated.",
                 },
-                "transcript": [{"speaker": "fsm_event", "content": "interview_complete"}],
             }
         next_q = plan.questions[next_idx]
         return {
@@ -202,9 +215,6 @@ def decide_transition(state: dict) -> dict:
                 "expected_concepts": next_q.expected_concepts,
                 "followup_probe": next_q.followup_probe,
             },
-            "transcript": [
-                {"speaker": "fsm_event", "content": f"{next_q.question_id} -> advanced"}
-            ],
         }
 
     if phase == "redirect":
@@ -235,15 +245,27 @@ def decide_transition(state: dict) -> dict:
         evaluation = state.get("evaluation") or {}
         if evaluation.get("off_topic"):
             return decide_transition({**state, "phase": "redirect"})
+
+        # A follow-up answer is terminal for this question — never ask a second probe.
+        if state.get("awaiting_followup"):
+            return {
+                "awaiting_followup": False,
+                "decision": "advance_ready",
+                "response": {
+                    "status": "ADVANCE_READY",
+                    "instruction": "Acknowledge the follow-up answer naturally, then call advance_question.",
+                },
+            }
         if evaluation.get("score", 0) >= 4 or not state.get("followup"):
             return {
                 "decision": "advance_ready",
                 "response": {
                     "status": "ADVANCE_READY",
-                    "instruction": "Briefly acknowledge the answer, then call advance_question.",
+                    "instruction": "Briefly acknowledge the answer, pause, then call advance_question.",
                 },
             }
         return {
+            "awaiting_followup": True,
             "decision": "followup",
             "response": {"status": "ASK_FOLLOWUP", "followup": state.get("followup", "")},
         }
@@ -261,6 +283,5 @@ def route_phase(state: dict) -> str:
 
 
 def route_after_decision(state: dict) -> str:
-    if state.get("phase") == "advance" and state.get("decision") == "advance":
-        return "select_question"
+    # decide_transition already carries the next question in its response.
     return "__end__"

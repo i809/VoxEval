@@ -67,8 +67,12 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
         self.db_path = os.path.join(self.tmpdir.name, "test.db")
         self.conn = db.get_db(self.db_path)
         db.init_schema(self.conn)
+        # Tests must never emit traces to a real Langfuse project.
+        self.tracing_patch = patch.object(settings, "enable_tracing", False)
+        self.tracing_patch.start()
 
     def tearDown(self):
+        self.tracing_patch.stop()
         self.conn.close()
         self.tmpdir.cleanup()
 
@@ -245,7 +249,7 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
             ):
                 root_resp = client.get("/", follow_redirects=False)
                 self.assertEqual(root_resp.status_code, 307)
-                self.assertEqual(root_resp.headers["location"], "/prebuilt/")
+                self.assertEqual(root_resp.headers["location"], "/setup")
 
                 prebuilt_resp = client.get("/prebuilt/")
                 self.assertEqual(prebuilt_resp.status_code, 200)
@@ -359,26 +363,28 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
         """The prebuilt client calls POST /start and expects a sessionId back."""
         main.active_plans.clear()
         sample_plan = _sample_plan(chunk_id=1)
+        main.active_plans["prepared1"] = sample_plan
         try:
             with (
-                patch(
-                    "src.main.compile_interview_plan",
-                    new=AsyncMock(return_value=sample_plan),
-                ),
                 patch("src.main.get_embedder", return_value=MagicMock()),
                 TestClient(main.app) as client,
             ):
+                body = {
+                    "createDailyRoom": False,
+                    "enableDefaultIceServers": True,
+                    "transport": "webrtc",
+                }
+                denied = client.post("/start", json=body)
+                self.assertEqual(denied.status_code, 403)
+
                 resp = client.post(
                     "/start",
-                    json={
-                        "createDailyRoom": False,
-                        "enableDefaultIceServers": True,
-                        "transport": "webrtc",
-                    },
+                    json=body,
+                    cookies={"voxeval_session_id": "prepared1"},
                 )
                 self.assertEqual(resp.status_code, 200)
                 session_id = resp.json()["sessionId"]
-                self.assertIn(session_id, main.active_plans)
+                self.assertEqual(session_id, "prepared1")
 
                 routes = {route.path for route in main.app.routes}
                 self.assertIn("/sessions/{session_id}/api/offer", routes)
@@ -492,6 +498,103 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
         with patch.object(settings, "enable_tracing", False):
             self.assertFalse(tracing_enabled())
             self.assertIsNone(get_client())
+
+
+    async def test_graph_waits_for_followup_answer_before_advance(self):
+        plan = _sample_plan(chunk_id=1)
+        db.save_session_sync(
+            self.conn, "sess_pacing", "Arka", "AI Systems Engineer", "text", plan.model_dump_json()
+        )
+        with (
+            patch.object(settings, "db_path", self.db_path),
+            patch.object(settings, "google_api_key", ""),
+        ):
+            first = await run_graph(
+                "sess_pacing",
+                "evaluate",
+                plan=plan.model_dump(),
+                question_idx=0,
+                awaiting_followup=False,
+                answer="I think we use timeouts.",
+                chunks=[],
+            )
+            second = await run_graph(
+                "sess_pacing",
+                "evaluate",
+                plan=plan.model_dump(),
+                question_idx=0,
+                awaiting_followup=True,
+                answer="Randomized election timeouts avoid split votes.",
+                chunks=[],
+            )
+        self.assertEqual(first["decision"], "followup")
+        self.assertTrue(first["awaiting_followup"])
+        self.assertEqual(second["decision"], "advance_ready")
+        self.assertFalse(second["awaiting_followup"])
+
+    def test_pdf_upload_extracts_text(self):
+        import fitz
+
+        document = fitz.open()
+        page = document.new_page()
+        page.insert_text((72, 72), "Built a Raft KV store in Rust")
+        pdf_bytes = document.tobytes()
+        document.close()
+        with (
+            patch("src.main.get_embedder", return_value=MagicMock()),
+            TestClient(main.app) as client,
+        ):
+            resp = client.post(
+                "/api/upload",
+                files={"file": ("resume.pdf", pdf_bytes, "application/pdf")},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("Raft", resp.json()["text"])
+            bad = client.post(
+                "/api/upload",
+                files={"file": ("resume.txt", b"not a pdf", "text/plain")},
+            )
+            self.assertEqual(bad.status_code, 400)
+
+    async def test_evaluation_signals_keep_session_id_and_metrics(self):
+        from src.observability import observability
+
+        db.save_session_sync(
+            self.conn,
+            "sess_sig",
+            "Nina",
+            "Backend Engineer",
+            "text",
+            _sample_plan().model_dump_json(),
+        )
+        await observability.emit(
+            self.conn,
+            "sess_sig",
+            "graph_evaluation",
+            {"decision": "followup"},
+            duration_ms=42.0,
+            counter="graph_evaluation.total",
+            timing="graph_evaluation",
+        )
+        observability.incr("followup.total")
+
+        await observability.emit(
+            self.conn, "sess_sig", "call_connected", counter="call_connected.total"
+        )
+        await observability.emit(
+            self.conn, "sess_sig", "call_closed", counter="call_closed.total"
+        )
+
+        signals = observability.session_signals(self.conn, "sess_sig")
+        self.assertEqual(signals["session_id"], "sess_sig")
+        self.assertEqual(signals["followups_asked"], 1)
+        self.assertGreater(signals["avg_turn_e2e_ms"], 0)
+        self.assertEqual(observability.system_summary(self.conn)["early_terminations"], 1)
+
+        db.save_evaluation_sync(self.conn, {**signals, "overall_score": 4.0})
+        loaded = db.load_evaluation_sync(self.conn, "sess_sig")
+        self.assertEqual(loaded["session_id"], "sess_sig")
+        self.assertEqual(loaded["overall_score"], 4.0)
 
 
 if __name__ == "__main__":

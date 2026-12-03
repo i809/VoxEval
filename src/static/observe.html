@@ -124,9 +124,14 @@ async function renderCards() {
     const items = [
       ['Sessions', s.sessions_total],
       ['Completed', s.sessions_completed],
+      ['Early exits', s.early_terminations],
       ['Calls connected', s.calls_connected],
+      ['Barge-ins', s.barge_ins],
+      ['Follow-ups', s.followups_asked],
+      ['ASR failures', s.asr_failures],
       ['RAG avg', fmtMs((t['tool_call.search_codebase'] || {}).avg_ms)],
       ['ASR avg', fmtMs((t['asr_done'] || {}).avg_ms)],
+      ['Graph avg', fmtMs((t['graph_evaluation'] || {}).avg_ms)],
       ['Errors', s.errors],
       ['Uptime', `${Math.round(s.uptime_seconds / 60)} min`],
       ['Health', h.status],
@@ -202,9 +207,12 @@ async function renderDetail() {
     if (ev) {
       const kv = el('div', 'kv');
       for (const [k, label] of [['rubric_coverage','Coverage'],['questions_advanced','Questions'],
-                                ['rag_hits','RAG hits'],['asr_turns','ASR turns'],
-                                ['grader_attempts','Grader attempts'],['grader_fallbacks','Fallbacks'],
-                                ['degraded','Degraded']]) {
+                                ['followups_asked','Follow-ups'],['barge_ins','Barge-ins'],
+                                ['asr_turns','ASR turns'],['asr_failures','ASR failures'],
+                                ['avg_turn_e2e_ms','Turn latency (ms)'],
+                                ['evidence_grounded_rate','Evidence grounded'],
+                                ['rag_hits','RAG hits'],['grader_attempts','Grader attempts'],
+                                ['grader_fallbacks','Fallbacks'],['degraded','Degraded']]) {
         kv.append(el('div', 'k', label), el('div', '', String(ev[k] ?? '—')));
       }
       box.append(kv);

@@ -4,6 +4,8 @@ import sqlite3
 import httpx
 import trafilatura
 from google import genai
+from loguru import logger
+from google.genai.errors import APIError
 
 from src.config import settings
 from src.db import embed_texts_sync, save_session_sync, store_indexed_chunks_sync
@@ -165,8 +167,8 @@ SOURCE MATERIAL (with chunk_ids):
 {corpus}
 
 INSTRUCTIONS:
-1. Create exactly 4 high-signal technical questions grounded directly in the candidate's own architecture, code decisions, resume, or the role requirements. Never invent topics outside the focus list.
-2. Keep `core_question` and `followup_probe` natural and concise for spoken audio (max 2 sentences). Write them the way a warm senior engineer would actually speak — no robotic phrasing.
+1. Create exactly 4 high-signal technical questions grounded directly in the candidate's own architecture, code decisions, resume, or the role requirements. Never invent topics outside the focus list. Each question must be a REAL-WORLD scenario from their experience ("how did you handle X in your system", "how would you apply that to production"), not abstract trivia. Set `question_intent` to the practical skill being tested.
+2. Keep `core_question` and `followup_probe` natural, spoken English only, and concise (max 2 sentences). Write them the way a warm senior engineer would actually speak — no robotic phrasing.
 3. Cite the exact `source_chunk_id` integer from the material above for each question, and list supporting chunk ids in `source_chunk_ids`.
 4. Add 1-3 `evidence_signals` (concrete phrases that would indicate a strong answer) and a short `followup_strategy` explaining what a good follow-up should probe.
 5. Write `opening_line`: a warm 1-2 sentence greeting that names the candidate, their role, and the topics you'll cover.
@@ -174,14 +176,28 @@ INSTRUCTIONS:
 """
 
     client = _get_genai_client()
-    response = await client.aio.models.generate_content(
-        model=settings.planner_model,
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": InterviewPlan,
-        },
-    )
+    response = None
+    for attempt in range(3):
+        try:
+            response = await client.aio.models.generate_content(
+                model=settings.planner_model,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": InterviewPlan,
+                },
+            )
+            break
+        except APIError as exc:
+            if exc.code in (500, 502, 503, 504) and attempt < 2:
+                delay = 2 ** attempt
+                logger.warning(
+                    f"Planner model returned {exc.code}; retrying in {delay}s "
+                    f"(attempt {attempt + 1}/3)."
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise
     plan = InterviewPlan.model_validate_json(response.text)
 
     # Ensure the structured profile and persona survive even if the planner omitted them.

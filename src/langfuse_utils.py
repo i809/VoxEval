@@ -5,6 +5,7 @@ configured, so local development and tests never need a Langfuse account.
 """
 
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,11 @@ def _credentials() -> tuple[str, str]:
     return _file_credentials
 
 
+def get_credentials() -> tuple[str, str]:
+    """Public accessor for the resolved Langfuse public/secret key pair."""
+    return _credentials()
+
+
 def tracing_enabled() -> bool:
     public, secret = _credentials()
     return bool(settings.enable_tracing and public and secret)
@@ -67,6 +73,19 @@ def get_client():
     return _client
 
 
+def trace_context(session_id: str, tags: list[str] | None = None):
+    """Attach a session id to every span created inside the context (best effort)."""
+    if not tracing_enabled():
+        return nullcontext()
+    try:
+        from langfuse import propagate_attributes
+
+        return propagate_attributes(session_id=session_id, tags=tags or [])
+    except Exception as exc:  # pragma: no cover - depends on external package
+        logger.debug(f"Langfuse trace context skipped: {exc}")
+        return nullcontext()
+
+
 def get_callback_handler():
     """CallbackHandler for LangGraph runs; None when tracing is disabled."""
     if not tracing_enabled():
@@ -83,7 +102,14 @@ def get_callback_handler():
 def _safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not settings.langfuse_redact_pii:
         return payload
-    sensitive = {"resume_text", "jd_text", "candidate_answer", "answer", "content"}
+    sensitive = {
+        "resume_text",
+        "jd_text",
+        "candidate_answer",
+        "answer",
+        "content",
+        "transcript",
+    }
     return {
         key: ("[redacted]" if key in sensitive else value)
         for key, value in payload.items()

@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from src.config import settings
 from src.graph import nodes
 from src.graph.state import InterviewState
-from src.langfuse_utils import get_callback_handler
+from src.langfuse_utils import get_callback_handler, trace_context
 
 
 def build_graph(saver):
@@ -46,9 +46,12 @@ async def run_graph(session_id: str, phase: str, **payload):
         config: dict = {
             "configurable": {"thread_id": session_id},
             "recursion_limit": 25,
+            # Group graph spans by interview session in Langfuse.
+            "metadata": {"langfuse_session_id": session_id, "langfuse_tags": ["graph"]},
         }
         handler = get_callback_handler()
         if handler is not None:
             config["callbacks"] = [handler]
         state = {"phase": phase, "session_id": session_id, **payload}
-        return await graph.ainvoke(state, config=config)
+        with trace_context(session_id, tags=["graph"]):
+            return await graph.ainvoke(state, config=config)

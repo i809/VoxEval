@@ -57,12 +57,25 @@
         <option value="A rigorous systems interviewer who probes depth without lecturing">Rigorous systems interviewer</option>
         <option value="A friendly peer engineer having a technical conversation">Friendly peer</option>
       </select>
+      <label>Interviewer voice</label>
+      <select name="voice">
+        <option value="Charon">Charon — deep, calm</option>
+        <option value="Puck">Puck — bright</option>
+        <option value="Kore">Kore — firm</option>
+        <option value="Fenrir">Fenrir — strong</option>
+        <option value="Aoede">Aoede — melodic</option>
+        <option value="Leda">Leda — expressive</option>
+        <option value="Orus">Orus — firm</option>
+        <option value="Zephyr">Zephyr — bright</option>
+      </select>
       <label>Focus topics (comma separated)</label>
       <input name="focus_topics" placeholder="Raft consensus, WAL durability, log compaction" />
       <label>Off-limit topics (comma separated)</label>
       <input name="avoid_topics" placeholder="Salary, personal life" />
+      <label>Resume PDF (optional)</label>
+      <input type="file" id="resume_pdf" accept="application/pdf" />
       <label>Resume / background (paste text)</label>
-      <textarea name="resume_text" placeholder="Paste the candidate's resume or a short background..."></textarea>
+      <textarea name="resume_text" placeholder="Paste the candidate's resume, or upload a PDF above..."></textarea>
       <label>Job description (paste text)</label>
       <textarea name="jd_text" placeholder="Paste the role requirements..."></textarea>
       <label>GitHub repository URL (optional)</label>
@@ -80,19 +93,30 @@ $('form').addEventListener('submit', async (e) => {
   const btn = $('submit'), status = $('status');
   const f = new FormData(e.target);
   btn.disabled = true; status.className = 'status'; status.textContent = 'Compiling rubric and indexing context…';
-  const payload = {
-    candidate_name: f.get('candidate_name'),
-    role_title: f.get('role_title'),
-    seniority: f.get('seniority'),
-    company: f.get('company'),
-    persona: f.get('persona'),
-    focus_topics: split(f.get('focus_topics') || ''),
-    avoid_topics: split(f.get('avoid_topics') || ''),
-    resume_text: f.get('resume_text'),
-    jd_text: f.get('jd_text'),
-    source_input: f.get('source_input'),
-  };
   try {
+    let resumeText = f.get('resume_text') || '';
+    const pdf = $('resume_pdf').files[0];
+    if (pdf) {
+      status.textContent = 'Extracting text from resume PDF…';
+      const form = new FormData();
+      form.append('file', pdf);
+      const up = await fetch('/api/upload', { method: 'POST', body: form });
+      if (!up.ok) throw new Error((await up.json()).detail || 'PDF upload failed');
+      resumeText = (await up.json()).text;
+    }
+    const payload = {
+      candidate_name: f.get('candidate_name'),
+      role_title: f.get('role_title'),
+      seniority: f.get('seniority'),
+      company: f.get('company'),
+      persona: f.get('persona'),
+      profile: { voice: f.get('voice') },
+      focus_topics: split(f.get('focus_topics') || ''),
+      avoid_topics: split(f.get('avoid_topics') || ''),
+      resume_text: resumeText,
+      jd_text: f.get('jd_text'),
+      source_input: f.get('source_input'),
+    };
     const r = await fetch('/api/prepare', {
       method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
     });

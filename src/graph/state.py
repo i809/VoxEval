@@ -17,5 +17,6 @@ class InterviewState(TypedDict):
     followup: str
     decision: str
     redirect_count: int
+    awaiting_followup: bool
     next_idx: int
     response: dict

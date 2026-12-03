@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 import io
 import sqlite3
+import time
 import wave
 from groq import AsyncGroq
 from loguru import logger
@@ -19,6 +20,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 from src.config import settings
 from src.db import record_turn_sync
+from src.observability import observability
 
 
 class VADTurnTranscriber(FrameProcessor):
@@ -107,25 +109,64 @@ class VADTurnTranscriber(FrameProcessor):
         num_channels: int = 1,
     ) -> None:
         if self.groq is None:
-            logger.warning("Shadow ASR skipped: GROQ_API_KEY is not configured.")
-            return
-        try:
-            wav_io = self._pcm_to_wav(pcm_bytes, sample_rate=sample_rate, num_channels=num_channels)
-            transcript = await self.groq.audio.transcriptions.create(
-                file=wav_io,
-                model=settings.shadow_asr_model,
-                response_format="text",
+            await observability.emit(
+                self.db_conn,
+                self.session_id,
+                "asr_failed",
+                {"reason": "groq_key_missing", "question_idx": question_idx},
+                counter="asr_failed.total",
             )
-            cleaned = transcript.strip()
-            if cleaned:
-                logger.info(f"[Shadow ASR | Q{question_idx + 1}]: {cleaned}")
-                await asyncio.to_thread(
-                    record_turn_sync,
+            return
+
+        started = time.perf_counter()
+        wav_io = self._pcm_to_wav(pcm_bytes, sample_rate=sample_rate, num_channels=num_channels)
+        transcript = None
+        for attempt in range(2):  # one retry for transient Groq rate limits
+            try:
+                wav_io.seek(0)  # rewind before every attempt, including the retry
+                transcript = await self.groq.audio.transcriptions.create(
+                    file=wav_io,
+                    model=settings.shadow_asr_model,
+                    response_format="text",
+                )
+                break
+            except Exception as exc:
+                rate_limited = getattr(exc, "status_code", None) == 429 or "429" in str(exc)
+                if attempt == 0 and rate_limited:
+                    await asyncio.sleep(1.0)
+                    continue
+                logger.warning(f"Shadow ASR turn skipped: {exc}")
+                await observability.emit(
                     self.db_conn,
                     self.session_id,
-                    question_idx,
-                    "candidate",
-                    cleaned,
+                    "asr_failed",
+                    {"reason": str(exc)[:120], "question_idx": question_idx},
+                    counter="asr_failed.total",
                 )
-        except Exception as exc:
-            logger.warning(f"Shadow ASR turn skipped: {exc}")
+                return
+
+        cleaned = (transcript or "").strip()
+        duration_ms = (time.perf_counter() - started) * 1000
+        if cleaned:
+            logger.info(f"[Shadow ASR | Q{question_idx + 1}]: {cleaned}")
+            await asyncio.to_thread(
+                record_turn_sync,
+                self.db_conn,
+                self.session_id,
+                question_idx,
+                "candidate",
+                cleaned,
+            )
+        await observability.emit(
+            self.db_conn,
+            self.session_id,
+            "asr_done",
+            {
+                "question_idx": question_idx,
+                "chars": len(cleaned),
+                "transcript": cleaned[:200],
+            },
+            duration_ms=duration_ms,
+            counter="asr_done.total",
+            timing="asr_done",
+        )

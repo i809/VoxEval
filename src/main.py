@@ -5,7 +5,7 @@ import os
 import time
 import uuid
 from aiortc.sdp import candidate_from_sdp
-from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
@@ -22,16 +22,6 @@ from src.schemas import InterviewPlan, PrepareRequest
 
 db_conn = get_db()
 init_schema(db_conn)
-
-# Used when the prebuilt browser client connects before an explicit /api/prepare call.
-DEFAULT_SOURCE_INPUT = (
-    "Technical interview reference material. Raft consensus elects a leader with randomized "
-    "election timeouts to avoid split votes; each term is monotonically increasing. A write-ahead "
-    "log must fsync entries before acknowledging AppendEntries responses, with batching to bound "
-    "tail latency. Log compaction uses InstallSnapshot RPC and lastIncludedIndex so slow followers "
-    "can catch up without blocking client writes. MVCC keeps snapshots consistent, and eBPF can "
-    "observe system calls without changing the kernel."
-)
 
 active_plans: dict[str, InterviewPlan] = {}
 pcs_map: dict[str, SmallWebRTCConnection] = {}
@@ -72,7 +62,9 @@ async def redirect_zero_dot_zero_host(request, call_next):
 
 
 @app.get("/")
-async def root():
+async def root(request: Request):
+    if not request.cookies.get("voxeval_session_id"):
+        return RedirectResponse(url="/setup")
     return RedirectResponse(url="/prebuilt/")
 
 
@@ -246,6 +238,9 @@ async def _create_webrtc_session(
                 signals = observability.session_signals(db_conn, session_id)
                 signals["overall_score"] = report.overall_score
                 signals["hire_recommendation"] = report.hire_recommendation
+                signals["evidence_grounded_rate"] = await asyncio.to_thread(
+                    _evidence_grounded_rate, session_id, report
+                )
                 await asyncio.to_thread(db.save_evaluation_sync, db_conn, signals)
                 await asyncio.to_thread(
                     record_score, "overall_score", float(report.overall_score), session_id
@@ -320,25 +315,25 @@ async def start_bot(body: dict, http_request: Request):
 
     The prebuilt UI POSTs here with ``{"transport": "webrtc", ...}`` and expects a JSON
     body containing ``sessionId``; it then sends the SDP offer to
-    ``/sessions/{sessionId}/api/offer``. If no session was prepared yet, a small demo
-    session is compiled so the Connect button works out of the box.
+    ``/sessions/{sessionId}/api/offer``. A prepared session (cookie from /setup) is
+    required — an interview must never start with fabricated candidate details.
     """
     cookie_id = http_request.cookies.get("voxeval_session_id")
     requested_id = body.get("session_id") or body.get("sessionId") or cookie_id
+    if not requested_id:
+        raise HTTPException(
+            status_code=403,
+            detail="No interview session prepared. Complete /setup before connecting.",
+        )
     try:
         session_id, _ = _resolve_session_plan(requested_id)
     except HTTPException as exc:
-        if exc.status_code != 400 or requested_id:
-            raise
-        session_id = str(uuid.uuid4())[:8]
-        plan = await compile_interview_plan(
-            db_conn,
-            session_id,
-            "Guest Candidate",
-            "Software Engineer",
-            DEFAULT_SOURCE_INPUT,
-        )
-        active_plans[session_id] = plan
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=403,
+                detail="Prepared session not found. Complete /setup again before connecting.",
+            )
+        raise
     await observability.emit(
         db_conn,
         session_id,
@@ -357,6 +352,29 @@ async def get_report(session_id: str):
             return JSONResponse(content=json.load(f))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Report not ready yet")
+
+
+def _evidence_grounded_rate(session_id: str, report) -> float:
+    """Fraction of scorecard evidence quotes verbatim in the candidate's transcript."""
+    if not report.question_breakdown:
+        return 0.0
+    lines = [
+        row[0]
+        for row in db_conn.execute(
+            "SELECT content FROM turns WHERE session_id = ? AND speaker = 'candidate'",
+            (session_id,),
+        ).fetchall()
+    ]
+    grounded = sum(
+        1
+        for item in report.question_breakdown
+        if item.evidence_quote
+        and (
+            item.evidence_quote == "No technical response provided"
+            or any(item.evidence_quote in line for line in lines)
+        )
+    )
+    return round(grounded / len(report.question_breakdown), 2)
 
 
 def _rows_as_dicts(cursor) -> list[dict]:
@@ -433,6 +451,40 @@ async def get_evaluation(session_id: str):
     if evaluation is None:
         raise HTTPException(status_code=404, detail="Evaluation not ready yet")
     return JSONResponse(content=evaluation)
+
+
+def _extract_pdf_text(data: bytes) -> str:
+    """Extract selectable text from a born-digital PDF using PyMuPDF."""
+    import fitz  # imported lazily so a missing optional install cannot break startup
+
+    document = fitz.open(stream=data, filetype="pdf")
+    try:
+        return "\n".join(page.get_text() for page in document).strip()
+    finally:
+        document.close()
+
+
+@app.post("/api/upload")
+async def upload_resume(file: UploadFile = File(...)):
+    """Extract resume text from an uploaded PDF for /setup."""
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF resumes are supported")
+    max_bytes = 10 * 1024 * 1024
+    if file.size and file.size > max_bytes:
+        raise HTTPException(status_code=413, detail="PDF must be smaller than 10 MB")
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="PDF must be smaller than 10 MB")
+    try:
+        text = await asyncio.to_thread(_extract_pdf_text, data)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not read PDF: {exc}")
+    if not text:
+        raise HTTPException(
+            status_code=422,
+            detail="No selectable text found — scanned PDFs require OCR first",
+        )
+    return {"text": text[:20000]}
 
 
 @app.get("/setup", response_class=HTMLResponse)

@@ -36,8 +36,11 @@ Browser ──WebRTC/Opus──▶ SmallWebRTCTransport ──▶ VADProcessor
 
 The real-time voice actor is still Gemini Live over Pipecat, but interview state, answer
 evaluation, and grounded follow-up generation now run in a **LangGraph** control plane with a
-durable SQLite checkpointer. **Langfuse** Cloud receives Pipecat turn traces (OTEL) and graph
-node spans (LangChain callback), with PII redacted by default.
+durable SQLite checkpointer. The graph is the **sole owner of the FSM**: `bot.py` mirrors the
+current question index for fast tool responses, but every transition is committed by the graph.
+A follow-up is terminal for its question — the candidate is never advanced before answering it.
+**Langfuse** Cloud receives Pipecat turn traces (OTEL/HTTP) and graph node spans (LangChain
+callback), with PII redacted by default.
 
 See [`RUNBOOK.md`](RUNBOOK.md) for step-by-step run instructions, [`UI_TESTING.md`](UI_TESTING.md)
 for the browser test matrix, and [`project_details.txt`](project_details.txt) for the full design
@@ -104,18 +107,26 @@ Terminal 1 — start the server:
 uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
 ```
 
-Terminal 2 — prepare a session from a GitHub repo, web URL, or raw text:
+Open <http://localhost:7860/setup> and fill in the candidate, role, resume (paste text or upload a
+PDF), optional JD/GitHub URL, interviewer persona, and voice. Submitting compiles the rubric,
+stores the session, and sets the `voxeval_session_id` cookie before opening the interviewer.
+
+You can also prepare a session from the command line:
 
 ```bash
 curl -X POST "http://localhost:7860/api/prepare" \
-  -G \
-  --data-urlencode "candidate_name=Arka" \
-  --data-urlencode "role_title=AI Systems Engineer" \
-  --data-urlencode "source_input=https://github.com/owner/repo"
+  -H "Content-Type: application/json" \
+  -d '{
+    "candidate_name": "Nina Patel",
+    "role_title": "Senior Backend Engineer",
+    "resume_text": "Built a Raft-backed KV store in Rust...",
+    "profile": {"voice": "Aoede"}
+  }'
 ```
 
 Then open <http://localhost:7860/prebuilt/> in Chrome/Firefox, grant microphone access, and click
-**Connect**. `localhost` is a secure WebRTC origin, so no TLS is required locally.
+**Connect**. An interview cannot start without a prepared session; `/start` returns `403` and `/`
+redirects to `/setup`. `localhost` is a secure WebRTC origin, so no TLS is required locally.
 
 Test barge-in by interrupting the interviewer mid-sentence, test grounding by mentioning a
 specific file from the repo, and test the max-1-follow-up rule by answering *"I'm not sure"* to a
@@ -125,9 +136,11 @@ probe. Click **Disconnect** when finished; the scorecard is generated within a f
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Redirect to `/prebuilt/` |
-| `POST` | `/api/prepare` | Ingest `candidate_name`, `role_title`, `source_input`; returns `session_id` + rubric |
-| `POST` | `/start` | Prebuilt-client handshake; returns `{"sessionId": "..."}` |
+| `GET` | `/` | Redirect to `/setup` (no session) or `/prebuilt/` (prepared) |
+| `GET` | `/setup` | Candidate/job/voice form with PDF resume upload |
+| `POST` | `/api/upload` | Extract text from a PDF resume (≤10 MB, selectable text) |
+| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo + `profile.voice`; returns `session_id` + rubric |
+| `POST` | `/start` | Prebuilt-client handshake; requires a prepared session, returns `{"sessionId": "..."}` |
 | `POST` | `/sessions/{session_id}/api/offer` | WebRTC SDP offer used by the prebuilt client |
 | `PATCH` | `/sessions/{session_id}/api/offer` | Trickle ICE candidates used by the prebuilt client |
 | `POST` | `/api/offer` | Legacy signaling route (renegotiate with `pc_id`) |
@@ -135,14 +148,33 @@ probe. Click **Disconnect** when finished; the scorecard is generated within a f
 | `GET` | `/api/report/{session_id}` | Generated JSON scorecard (404 until ready) |
 
 The bundled prebuilt UI uses the modern `/start` → `/sessions/{sessionId}/api/offer` handshake.
-If you click **Connect** without calling `/api/prepare` first, `/start` compiles a small built-in
-demo session automatically, so the browser flow works out of the box. For a real interview, call
-`/api/prepare` first so the rubric is grounded in your own repository, JD, or resume.
+`/start` requires a session prepared through `/setup` or `/api/prepare`; it never fabricates a
+demo candidate. This keeps every interview grounded in real candidate material.
 
 On disconnect the grader retries transient 5xx responses (429 falls straight through to the
 fallback model). If both grader models are unavailable, a clearly-labelled degraded scorecard is
 generated locally from the recorded FSM outcomes so a report is always produced. Scores are
 written to `reports/<session_id>.json` and `reports/<session_id>.md`.
+
+## Voice and language
+
+The interviewer speaks English only (`language="en-US"`). Choose a Gemini Live voice on `/setup`
+(Charon, Puck, Kore, Fenrir, Aoede, Leda, Orus, Zephyr); the choice is stored in the session plan
+and applied when the Pipecat pipeline starts.
+
+## Observability
+
+`GET /observe` shows live process counters and per-session quality signals. Per-session metrics
+include turn end-to-end latency (graph evaluation + shadow ASR), barge-in count, early
+terminations, follow-up rate, ASR failures, rubric coverage, grader fallbacks, degraded-report
+rate, and the fraction of
+scorecard evidence quotes that appear verbatim in the candidate transcript. Events are persisted
+in SQLite and mirrored to Langfuse when tracing is enabled.
+
+To enable tracing, set `ENABLE_TRACING=true` and either `LANGFUSE_PUBLIC_KEY` /
+`LANGFUSE_SECRET_KEY` (or the git-ignored key files). Pipecat spans are exported over OTLP/HTTP to
+`<LANGFUSE_HOST>/api/public/otel/v1/traces`; the Langfuse SDK handles graph spans. Verify export
+by checking that a test span appears in Langfuse within ~30 s.
 
 ## Deployment
 
@@ -165,9 +197,11 @@ src/
   db.py            WAL/fts5/vec schema, ONNX embeddings, hybrid RRF search
   preflight.py     source ingestion + rubric planner
   transcriber.py   VAD-bounded shadow ASR buffer
-  bot.py           Pipecat WebRTC + Gemini Live + FSM tools
+  bot.py           Pipecat WebRTC + Gemini Live + graph-backed tools
+  graph/           LangGraph control plane (sole FSM owner)
+  observability.py counters, timing percentiles, session signals
   evaluator.py     evidence-cited grader with model fallback
-  main.py          FastAPI signaling server
+  main.py          FastAPI signaling server + /setup + /observe
 scripts/verify.py  offline end-to-end stack check
 tests/             unit & integration tests
 ```

@@ -15,6 +15,7 @@ class CandidateProfile(BaseModel):
     focus_topics: list[str] = Field(default_factory=list)
     avoid_topics: list[str] = Field(default_factory=list)
     persona: str = "A warm, senior staff engineer who keeps questions concise and grounded"
+    voice: str = "Charon"
 
 
 class InterviewQuestion(BaseModel):
@@ -32,6 +33,7 @@ class InterviewQuestion(BaseModel):
     source_chunk_id: int = Field(description="Primary chunk_id grounding this question")
     evidence_signals: list[str] = Field(default_factory=list)
     followup_strategy: str = ""
+    question_intent: str = ""
     source_chunk_ids: list[int] = Field(default_factory=list)
 
 

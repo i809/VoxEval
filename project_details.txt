@@ -1310,3 +1310,51 @@ audio frame.
 - `UI_TESTING.md` — manual browser test matrix, failure signatures, automated smoke instructions.
 - `scripts/ui_smoke.py` — agent-browser smoke test with fake-media Chrome.
 - `uv run pytest -q`, `uv run python scripts/verify.py`, `uv run python scripts/evaluate.py`.
+
+## 7. Real-world hardening (current)
+
+### 7.1 Single FSM owner and natural pacing
+- The LangGraph checkpoint is the source of truth for the interview FSM. `bot.py` keeps a mirror
+  (`fsm_state`) only for fast tool responses; every advance is committed by
+  `run_graph(session_id, "advance", ...)`, which returns the next question or `INTERVIEW_COMPLETE`.
+- A follow-up is terminal for its question. `decide_transition` sets `awaiting_followup=True` when
+  it asks a probe, and the next evaluation returns `advance_ready` without a second probe.
+  `advance_question` refuses while a follow-up is pending (`WAIT_FOR_ANSWER`).
+- The system prompt now requires waiting for the candidate's follow-up answer before advancing.
+- Silero VAD `stop_secs` is 1.0 s so thinking pauses do not clip turns; the shadow ASR consumes
+  the same VAD boundaries.
+
+### 7.2 Grounded, resume-based questions
+- The planner prompt requires real-world scenario questions drawn from the candidate's own
+  architecture, code, resume, or role, and emits `question_intent`.
+- `generate_followup` searches with the candidate's answer, quotes their last sentence, targets
+  exactly one missing concept, and is skipped when the answer already suffices or a probe was
+  just answered. The static `followup_probe` fallback was replaced with a candidate-referencing
+  question.
+- Empty candidate input returns `NO_ANSWER`; the actor says it didn't catch that and repeats the
+  current question instead of scoring silence.
+
+### 7.3 Voice, language, and setup gating
+- `CandidateProfile.voice` (default `Charon`) is chosen on `/setup` and applied to
+  `GeminiLiveLLMService` with `language="en-US"`. The interviewer speaks English only.
+- `/setup` supports PDF resume upload (`POST /api/upload`, PyMuPDF, 10 MB cap, clear error for
+  scanned PDFs) and persists voice with the session plan.
+- No auto-demo session: `/start` returns `403` without a prepared session and `/` redirects to
+  `/setup` when the `voxeval_session_id` cookie is absent.
+
+### 7.4 Tracing and observability
+- `setup_tracing()` now receives an `OTLPSpanExporter` pointed at
+  `<LANGFUSE_HOST>/api/public/otel/v1/traces` (the full trace path; the base URL 404s), with Basic
+  auth from the resolved keys and `x-langfuse-ingestion-version: 4`. It is registered once per
+  process.
+- New signals: turn end-to-end latency (`graph_evaluation`, `asr_done`), barge-ins
+  (`InterruptionFrame` observer), early terminations (closed calls without a completed report),
+  follow-up rate, ASR failures with reasons, and
+  `evidence_grounded_rate` (fraction of scorecard quotes found verbatim in the transcript).
+  These are persisted in `evaluations`, shown in `/observe`, and mirrored to Langfuse.
+- Shadow ASR retries one transient Groq failure, records `asr_failed` events with the reason, and
+  emits `asr_done` with latency and a transcript preview.
+
+### 7.5 Resilience
+- The planner retries transient Gemini 5xx up to three times with exponential backoff; the grader
+  keeps its model fallback and degraded local scorecard.

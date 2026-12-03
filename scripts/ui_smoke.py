@@ -5,12 +5,15 @@ Requires: agent-browser on PATH, Chrome/Chromium, and a running server on localh
 Prints PASS/FAIL per step; exits non-zero if any step fails.
 """
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -35,6 +38,36 @@ def ab(*args: str) -> str:
 def check(name: str, condition: bool, detail: str = "") -> bool:
     print(f"[{'PASS' if condition else 'FAIL'}] {name}{(' — ' + detail) if detail else ''}")
     return condition
+
+
+def post_json(path: str, payload: dict, timeout: int = 120) -> tuple[int, dict]:
+    request = urllib.request.Request(
+        f"{BASE}{path}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def prepare_session() -> str:
+    """Compile a real session through the public API so /start is allowed."""
+    status, body = post_json(
+        "/api/prepare",
+        {
+            "candidate_name": "Smoke Candidate",
+            "role_title": "Backend Engineer",
+            "resume_text": "Built a Raft-backed KV store with fsync-batched WAL and snapshot compaction.",
+            "profile": {"voice": "Charon"},
+        },
+    )
+    if status != 200 or not body.get("session_id"):
+        raise RuntimeError(f"/api/prepare failed ({status}): {body}")
+    return body["session_id"]
 
 
 def wait_for_text(text: str, timeout: int = 60) -> str:
@@ -79,8 +112,17 @@ def main() -> None:
     failures = 0
     try:
         time.sleep(3)
+        status, _ = post_json("/start", {"transport": "webrtc"})
+        failures += not check("Unprepared /start is gated", status == 403, f"status={status}")
+
+        session_id = prepare_session()
+        failures += not check("Session prepared", bool(session_id), session_id)
+
         ab("connect", str(CDP_PORT))
+        ab("open", f"{BASE}/setup")
+        ab("eval", f"document.cookie='voxeval_session_id={session_id}; path=/'")
         ab("open", f"{BASE}/prebuilt/")
+        time.sleep(4)  # let the prebuilt client finish initializing
         snapshot = ab("snapshot", "-i", "-c")
         failures += not check("UI renders", "Pipecat Playground" in snapshot)
         failures += not check("Connect button present", "Connect" in snapshot)
