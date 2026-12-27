@@ -326,9 +326,21 @@
       try {
         const response = await fetch(`/api/report/${encodeURIComponent(sessionId)}`);
         if (response.ok) {
+          hideError();
           setStatus("Scorecard ready", "connected");
           els.reportLink.href = `/report/${encodeURIComponent(sessionId)}`;
           els.reportLink.hidden = false;
+          return;
+        }
+        const detail = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}`
+        ).then((r) => r.json()).catch(() => null);
+        if (detail && detail.report_unavailable) {
+          setStatus("No scorecard for this call", "warn");
+          showError(
+            "The call ended before any transcript was recorded, so no scorecard was generated. " +
+            "Return to Setup to prepare another interview."
+          );
           return;
         }
       } catch (_) {

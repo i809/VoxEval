@@ -167,6 +167,15 @@ def record_turn_sync(
         conn.commit()
 
 
+def set_session_status_sync(conn: sqlite3.Connection, session_id: str, status: str) -> None:
+    """Update the lifecycle status of a prepared session."""
+    with _db_lock:
+        conn.execute(
+            "UPDATE sessions SET status = ? WHERE session_id = ?", (status, session_id)
+        )
+        conn.commit()
+
+
 def load_turns_sync(
     conn: sqlite3.Connection, session_id: str, after: int = 0, limit: int = 500
 ) -> list[dict]:

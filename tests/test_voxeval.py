@@ -1174,25 +1174,26 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
             main.pcs_map.pop("pc_test", None)
 
     async def test_second_concurrent_interview_is_refused(self):
-        """The laptop runs one interview at a time; a second offer is a 409."""
+        """The laptop runs one interview at a time; a second session gets a 409."""
         main.active_calls.clear()
         main.active_calls["pc_running"] = "sess_running"
         try:
             with (
                 patch(
                     "src.main._resolve_session_plan",
-                    return_value=("sess_running", _sample_plan()),
+                    return_value=("sess_other", _sample_plan()),
                 ),
                 patch("src.main.SmallWebRTCConnection") as conn_cls,
             ):
                 with self.assertRaises(HTTPException) as raised:
                     await main._create_webrtc_session(
-                        {"sdp": "offer", "type": "offer"}, BackgroundTasks(), "sess_running"
+                        {"sdp": "offer", "type": "offer"}, BackgroundTasks(), "sess_other"
                     )
             self.assertEqual(raised.exception.status_code, 409)
             conn_cls.assert_not_called()
         finally:
             main.active_calls.clear()
+            main.superseded_calls.clear()
 
     async def test_build_pipeline_wires_local_voice_stack(self):
         plan = _sample_plan(chunk_id=1)
@@ -2074,6 +2075,74 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/static/observe.js", observe)
             self.assertIn('aria-current="page"', observe)
             self.assertNotIn("--bg: #0b0f14", observe)
+
+    async def test_retry_replaces_same_session_call_and_sets_status(self):
+        plan = _sample_plan(chunk_id=1)
+        counter = iter(range(1, 10))
+
+        class FakeConnection:
+            def __init__(self, **_kwargs):
+                self.pc_id = f"new-pc-{next(counter)}"
+
+            async def initialize(self, **_kwargs):
+                return None
+
+            def get_answer(self):
+                return {"sdp": "v=0", "type": "answer", "pc_id": self.pc_id}
+
+            def event_handler(self, _name):
+                return lambda fn: fn
+
+        with (
+            patch.dict(main.active_plans, {"sess_retry": plan}, clear=True),
+            patch.object(main, "active_calls", {"old-pc": "sess_retry"}),
+            patch.object(main, "pcs_map", {}),
+            patch.object(main, "bot_done_events", {}),
+            patch.object(main, "superseded_calls", set()),
+            patch.object(main, "SmallWebRTCConnection", FakeConnection),
+            patch.object(main, "run_interview_bot", new=AsyncMock()),
+            patch.object(main.observability, "emit", new=AsyncMock()),
+            patch.object(main.db, "set_session_status_sync") as set_status,
+        ):
+            first = await main._create_webrtc_session(
+                {"sdp": "v=0", "type": "offer"}, BackgroundTasks(), "sess_retry"
+            )
+            second = await main._create_webrtc_session(
+                {"sdp": "v=0", "type": "offer"}, BackgroundTasks(), "sess_retry"
+            )
+            self.assertTrue(first["sdp"])
+            self.assertTrue(second["sdp"])
+            self.assertIn("old-pc", main.superseded_calls)
+            self.assertEqual(set_status.call_count, 2)
+            set_status.assert_called_with(main.db_conn, "sess_retry", "in_progress")
+
+    async def test_session_detail_reports_unavailable_scorecard(self):
+        plan = _sample_plan(chunk_id=1)
+        db.save_session_sync(
+            self.conn,
+            "sess_no_turns",
+            "Arka",
+            "AI Systems Engineer",
+            "text",
+            plan.model_dump_json(),
+        )
+        self.conn.execute(
+            "INSERT INTO events (session_id, kind, payload) VALUES (?, ?, '{}')",
+            ("sess_no_turns", "call_closed"),
+        )
+        self.conn.commit()
+
+        with (
+            patch.object(main, "db_conn", self.conn),
+            patch.object(settings, "reports_dir", os.path.join(self.tmpdir.name, "none")),
+            patch("src.main.get_embedder", return_value=MagicMock()),
+            TestClient(main.app) as client,
+        ):
+            detail = client.get("/api/sessions/sess_no_turns").json()
+            self.assertTrue(detail["report_unavailable"])
+            db.record_turn_sync(self.conn, "sess_no_turns", 0, "bot", "Welcome.")
+            detail = client.get("/api/sessions/sess_no_turns").json()
+            self.assertFalse(detail["report_unavailable"])
 
 
 if __name__ == "__main__":

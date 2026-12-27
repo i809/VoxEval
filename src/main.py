@@ -34,6 +34,9 @@ report_started_sessions: set[str] = set()
 # The local voice models are sized for one interview at a time.
 MAX_CONCURRENT_INTERVIEWS = 1
 active_calls: dict[str, str] = {}  # pc_id -> session_id
+# Connections replaced by a retry of the same session; their close events must
+# not emit call_closed or start grading for the new connection.
+superseded_calls: set[str] = set()
 
 
 @asynccontextmanager
@@ -185,6 +188,15 @@ async def _create_webrtc_session(
     session_id, plan = _resolve_session_plan(session_id_hint)
 
     pc_id = request.get("pc_id")
+    # A retry from the same session replaces its previous connection before the
+    # concurrency check, so a dropped peer's lingering slot cannot block it.
+    for old_pc_id, old_session_id in list(active_calls.items()):
+        if old_session_id == session_id and old_pc_id != pc_id:
+            active_calls.pop(old_pc_id, None)
+            pcs_map.pop(old_pc_id, None)
+            bot_done_events.pop(old_pc_id, None)
+            superseded_calls.add(old_pc_id)
+
     if pc_id and pc_id in pcs_map:
         webrtc_conn = pcs_map[pc_id]
         await webrtc_conn.renegotiate(
@@ -221,6 +233,7 @@ async def _create_webrtc_session(
         raise
     duration_ms = (time.perf_counter() - started) * 1000
     pcs_map[webrtc_conn.pc_id] = webrtc_conn
+    await asyncio.to_thread(db.set_session_status_sync, db_conn, session_id, "in_progress")
     await observability.emit(
         db_conn,
         session_id,
@@ -243,6 +256,9 @@ async def _create_webrtc_session(
 
     @webrtc_conn.event_handler("closed")
     async def on_closed(connection: SmallWebRTCConnection):
+        if connection.pc_id in superseded_calls:
+            superseded_calls.discard(connection.pc_id)
+            return
         active_calls.pop(connection.pc_id, None)
         pcs_map.pop(connection.pc_id, None)
         event = bot_done_events.pop(connection.pc_id, None)
@@ -272,6 +288,10 @@ async def _create_webrtc_session(
                     counter="error.total",
                 )
                 raise
+            if report is None:
+                await asyncio.to_thread(
+                    db.set_session_status_sync, db_conn, session_id, "abandoned"
+                )
             if report is not None:
                 signals = observability.session_signals(db_conn, session_id)
                 signals["overall_score"] = report.overall_score
@@ -515,6 +535,16 @@ async def session_detail(session_id: str):
             question_count = len(InterviewPlan.model_validate_json(row[5]).questions)
         except Exception:
             question_count = 0
+        report_ready = os.path.exists(
+            os.path.join(settings.reports_dir, f"{session_id}.json")
+        )
+        turn_count = db_conn.execute(
+            "SELECT COUNT(*) FROM turns WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+        call_closed = db_conn.execute(
+            "SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'call_closed'",
+            (session_id,),
+        ).fetchone()[0]
         return {
             "session_id": row[0],
             "candidate_name": row[1],
@@ -522,9 +552,8 @@ async def session_detail(session_id: str):
             "status": row[3],
             "created_at": row[4],
             "question_count": question_count,
-            "report_ready": os.path.exists(
-                os.path.join(settings.reports_dir, f"{session_id}.json")
-            ),
+            "report_ready": report_ready,
+            "report_unavailable": not report_ready and turn_count == 0 and call_closed > 0,
             "active_call": session_id in active_calls.values(),
         }
 
