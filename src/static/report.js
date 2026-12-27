@@ -19,6 +19,7 @@
     downloadJson: $("download-json"),
     downloadMd: $("download-md"),
     print: $("print"),
+    retry: $("retry"),
   };
 
   function recommendationClass(value) {
@@ -96,7 +97,9 @@
     els.questions.replaceChildren(...questions.map(questionBlock));
 
     els.downloadJson.href = `/api/report/${encodeURIComponent(sessionId)}`;
+    els.downloadJson.download = `voxeval-${sessionId}.json`;
     els.downloadMd.href = `/api/report/${encodeURIComponent(sessionId)}/markdown`;
+    els.downloadMd.download = `voxeval-${sessionId}.md`;
   }
 
   async function loadReport(deadline) {
@@ -115,6 +118,7 @@
         }
         els.pending.hidden = true;
         els.error.hidden = false;
+        els.retry.hidden = false;
         els.error.textContent =
           "No scorecard yet. Finish the interview first, or check back from the sessions page.";
         return;
@@ -124,9 +128,17 @@
       els.loading.hidden = true;
       els.pending.hidden = true;
       els.error.hidden = false;
+      els.retry.hidden = false;
       els.error.textContent = err.message || String(err);
     }
   }
+
+  els.retry.addEventListener("click", () => {
+    els.error.hidden = true;
+    els.retry.hidden = true;
+    els.loading.hidden = false;
+    loadReport(Date.now() + 120000);
+  });
 
   els.print.addEventListener("click", () => window.print());
   loadReport(Date.now() + 180000);

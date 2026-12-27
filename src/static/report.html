@@ -48,10 +48,13 @@
       <section id="questions" aria-label="Per-question scores"></section>
 
       <div class="form-actions">
-        <a class="button secondary" id="download-json" href="#">Download JSON</a>
-        <a class="button secondary" id="download-md" href="#">Download Markdown</a>
+        <a class="button secondary" id="download-json" download="voxeval-report.json">Download JSON</a>
+        <a class="button secondary" id="download-md" download="voxeval-report.md">Download Markdown</a>
         <button type="button" class="button secondary" id="print">Print</button>
         <a class="button" href="/sessions">All sessions</a>
+      </div>
+      <div class="form-actions mt-2">
+        <button type="button" class="button secondary" id="retry" hidden>Check again</button>
       </div>
     </article>
   </main>

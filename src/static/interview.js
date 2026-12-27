@@ -11,10 +11,13 @@
     timer: $("timer"),
     dot: $("dot"),
     status: $("status"),
+    speakingLine: $("speaking-line"),
+    progress: $("progress"),
     micLevel: $("mic-level"),
     error: $("error"),
     join: $("join"),
     end: $("end"),
+    retry: $("retry"),
     reportLink: $("report-link"),
     audio: $("remote-audio"),
     transcript: $("transcript"),
@@ -30,6 +33,8 @@
     ending: false,
     lastTurn: 0,
     turnCount: 0,
+    questionCount: 0,
+    speakingTimer: null,
     turnTimer: null,
     clockTimer: null,
     reportTimer: null,
@@ -139,21 +144,67 @@
     }
   }
 
-  function handleConnectionState(connectionState) {
-    if (connectionState === "connected") {
-      setStatus("Connected · the interviewer is listening", "connected");
-    } else if (connectionState === "disconnected") {
-      setStatus("Connection dropped · reconnecting…", "warn");
+  function updateProgress(highestIdx) {
+    if (!state.questionCount) {
+      els.progress.textContent = "";
+      return;
+    }
+    const current = Math.min(Math.max(highestIdx + 1, 1), state.questionCount);
+    els.progress.textContent = `Question ${current} of ${state.questionCount}`;
+  }
+
+  function markSpeaking(on) {
+    if (state.speakingTimer) clearTimeout(state.speakingTimer);
+    state.speakingTimer = null;
+    els.speakingLine.hidden = !on;
+    if (on) {
+      state.speakingTimer = setTimeout(() => { els.speakingLine.hidden = true; }, 8000);
+    }
+  }
+
+  function connectionHint(connectionState) {
+    if (connectionState === "disconnected") {
+      setStatus("Connection dropped", "warn");
+      showError("The connection dropped. Use Retry connection to rejoin this interview.");
+      els.retry.hidden = false;
     } else if (connectionState === "failed") {
-      showError("The call connection failed. End the interview and try again.");
       setStatus("Connection failed", "warn");
+      showError("The call connection failed. Use Retry connection to rejoin this interview.");
+      els.retry.hidden = false;
     } else if (connectionState === "closed" && !state.ending) {
       setStatus("Call closed", "");
+      els.retry.hidden = false;
     }
+  }
+
+  function handleConnectionState(connectionState) {
+    if (connectionState === "connected") {
+      hideError();
+      els.retry.hidden = true;
+      setStatus("Connected · the interviewer is listening", "connected");
+    } else if (connectionState === "connecting") {
+      setStatus("Connecting to the interviewer…", "warn");
+    } else {
+      connectionHint(connectionState);
+    }
+  }
+
+  function micErrorMessage(err) {
+    if (err && err.name === "NotAllowedError") {
+      return "Microphone access was blocked. Allow the microphone in your browser settings, then try again.";
+    }
+    if (err && (err.name === "NotFoundError" || err.name === "OverconstrainedError")) {
+      return "No microphone was found. Connect an audio input device, then try again.";
+    }
+    if (err && err.name === "NotReadableError") {
+      return "The microphone is in use by another application. Close it, then try again.";
+    }
+    return err && err.message ? err.message : String(err);
   }
 
   async function joinInterview() {
     hideError();
+    els.retry.hidden = true;
     els.join.disabled = true;
     setStatus("Requesting the microphone…", "warn");
     try {
@@ -209,9 +260,12 @@
       setStatus("Connected · the interviewer is speaking", "connected");
     } catch (err) {
       cleanupCall();
-      showError(err.message || String(err));
+      showError(micErrorMessage(err));
       setStatus("Not connected", "");
       els.join.disabled = false;
+      els.join.hidden = false;
+      els.end.hidden = true;
+      els.retry.hidden = false;
     }
   }
 
@@ -244,6 +298,9 @@
     els.transcript.scrollTop = els.transcript.scrollHeight;
     state.turnCount += 1;
     els.turnCount.textContent = `${state.turnCount} turn${state.turnCount === 1 ? "" : "s"}`;
+    if (typeof turn.question_idx === "number") updateProgress(turn.question_idx);
+    if (turn.speaker === "bot") markSpeaking(true);
+    if (turn.speaker === "candidate") markSpeaking(false);
   }
 
   async function pollTurns() {
@@ -291,7 +348,9 @@
     if (state.turnTimer) clearTimeout(state.turnTimer);
     if (state.clockTimer) clearTimeout(state.clockTimer);
     if (state.iceTimer) clearTimeout(state.iceTimer);
-    state.turnTimer = state.clockTimer = state.iceTimer = null;
+    if (state.speakingTimer) clearTimeout(state.speakingTimer);
+    state.turnTimer = state.clockTimer = state.iceTimer = state.speakingTimer = null;
+    markSpeaking(false);
     if (state.pc) {
       state.pc.onicecandidate = null;
       state.pc.ontrack = null;
@@ -329,6 +388,8 @@
       els.candidate.textContent = detail.candidate_name;
       els.role.textContent = detail.role_title;
       els.session.textContent = detail.session_id;
+      state.questionCount = Number(detail.question_count || 0);
+      updateProgress(0);
       document.title = `${detail.candidate_name} · VoxEval interview`;
       if (detail.report_ready) {
         els.reportLink.href = `/report/${encodeURIComponent(sessionId)}`;
@@ -348,6 +409,13 @@
 
   els.join.addEventListener("click", joinInterview);
   els.end.addEventListener("click", endInterview);
+  els.retry.addEventListener("click", async () => {
+    cleanupCall();
+    els.join.disabled = false;
+    els.join.hidden = false;
+    els.end.hidden = true;
+    await joinInterview();
+  });
   window.addEventListener("pagehide", cleanupCall);
   loadSession();
 })();

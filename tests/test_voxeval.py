@@ -2004,7 +2004,12 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertIn(marker, resp.text)
             setup = client.get("/setup")
-            self.assertIn("/interview/", setup.text)
+            self.assertIn("/static/setup.js", setup.text)
+            with open(
+                os.path.join(os.path.dirname(main.__file__), "static", "setup.js"),
+                encoding="utf-8",
+            ) as f:
+                self.assertIn("/interview/", f.read())
             markdown = client.get("/api/report/sess_ui/markdown")
             self.assertEqual(markdown.status_code, 200)
             self.assertIn("# Scorecard for sess_ui", markdown.text)
@@ -2042,6 +2047,33 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
             ).json()
             self.assertEqual([t["content"] for t in later], ["Thanks."])
             self.assertEqual(client.get("/api/sessions/missing").status_code, 404)
+
+    async def test_ui_review_retry_and_shared_design_contracts(self):
+        with (
+            patch("src.main.get_embedder", return_value=MagicMock()),
+            TestClient(main.app) as client,
+        ):
+            setup = client.get("/setup").text
+            self.assertIn('id="rubric-list"', setup)
+            self.assertIn('id="start-interview"', setup)
+            self.assertIn('id="prepare-another"', setup)
+            self.assertIn("/static/app.css", setup)
+            self.assertIn("/static/setup.js", setup)
+
+            interview = client.get("/interview/sess_ui").text
+            self.assertIn('id="retry"', interview)
+            self.assertIn('id="progress"', interview)
+            self.assertIn('id="speaking-line"', interview)
+
+            report = client.get("/report/sess_ui").text
+            self.assertIn('id="retry"', report)
+            self.assertIn("download=", report)
+
+            observe = client.get("/observe").text
+            self.assertIn("/static/app.css", observe)
+            self.assertIn("/static/observe.js", observe)
+            self.assertIn('aria-current="page"', observe)
+            self.assertNotIn("--bg: #0b0f14", observe)
 
 
 if __name__ == "__main__":

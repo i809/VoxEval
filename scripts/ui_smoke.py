@@ -54,21 +54,6 @@ def post_json(path: str, payload: dict, timeout: int = 120) -> tuple[int, dict]:
         return exc.code, json.loads(exc.read() or b"{}")
 
 
-def prepare_session() -> str:
-    """Compile a real session through the public API so /start is allowed."""
-    status, body = post_json(
-        "/api/prepare",
-        {
-            "candidate_name": "Smoke Candidate",
-            "role_title": "Backend Engineer",
-            "resume_text": "Built a Raft-backed KV store with fsync-batched WAL and snapshot compaction.",
-        },
-    )
-    if status != 200 or not body.get("session_id"):
-        raise RuntimeError(f"/api/prepare failed ({status}): {body}")
-    return body["session_id"]
-
-
 def wait_eval(expression: str, needle: str, timeout: int = 120) -> str:
     """Poll a DOM expression until it contains the needle (snapshots omit static text)."""
     deadline = time.time() + timeout
@@ -79,6 +64,18 @@ def wait_eval(expression: str, needle: str, timeout: int = 120) -> str:
             return last
         time.sleep(2)
     return last
+
+
+def submit_setup_form() -> None:
+    """Fill and submit the real /setup form, then wait for the rubric review."""
+    ab("fill", "#candidate_name", "Smoke Candidate")
+    ab("fill", "#role_title", "Backend Engineer")
+    ab("fill", "#resume_text", "Built a Raft-backed KV store with fsync-batched WAL and snapshot compaction.")
+    ab("find", "role", "button", "click", "--name", "Prepare interview")
+    review = wait_eval("document.getElementById('review').innerText", "expected concepts", 180)
+    if "check the questions" not in review.lower():
+        raise RuntimeError(f"Rubric review did not appear: {review[:300]}")
+
 
 
 def main() -> None:
@@ -115,17 +112,18 @@ def main() -> None:
         status, _ = post_json("/start", {"transport": "webrtc"})
         failures += not check("Unprepared /start is gated", status == 403, f"status={status}")
 
-        session_id = prepare_session()
-        failures += not check("Session prepared", bool(session_id), session_id)
-
         ab("connect", str(CDP_PORT))
         ab("open", f"{BASE}/setup")
-        ab("eval", f"document.cookie='voxeval_session_id={session_id}; path=/'")
-        ab("open", f"{BASE}/interview/{session_id}")
+        submit_setup_form()
+        failures += not check("Rubric review shown before call", True)
+
+        ab("find", "role", "button", "click", "--name", "Start interview")
         heading = wait_eval("document.querySelector('h1').textContent", "Interview room", 30)
         failures += not check(
             "Interview room renders", "interview room" in heading.lower()
         )
+        progress = wait_eval("document.getElementById('progress').textContent", "Question", 30)
+        failures += not check("Question progress shown", "question" in progress.lower(), progress)
 
         ab("find", "role", "button", "click", "--name", "Join interview")
         status = wait_eval(
@@ -134,11 +132,11 @@ def main() -> None:
         failures += not check("WebRTC connected", "connected" in status.lower(), status)
 
         transcript = wait_eval(
-            "document.getElementById('transcript').innerText", "interviewer", 90
+            "document.querySelectorAll('.turn.bot').length >= 1 ? 'BOT_TURN' : 'WAIT'",
+            "BOT_TURN",
+            90,
         )
-        failures += not check(
-            "Bot turn recorded", "interviewer" in transcript.lower()
-        )
+        failures += not check("Bot turn recorded", "BOT_TURN" in transcript, transcript)
 
         ab("find", "role", "button", "click", "--name", "End interview")
         ready = wait_eval(
@@ -147,6 +145,9 @@ def main() -> None:
         failures += not check(
             "Scorecard generated", "scorecard ready" in ready.lower(), ready
         )
+        ab("find", "role", "link", "click", "--name", "Open scorecard")
+        page = wait_eval("document.body.innerText", "question ledger", 60)
+        failures += not check("Scorecard page renders", "question ledger" in page.lower())
     except Exception as exc:
         print(f"[FAIL] smoke run: {exc}")
         failures += 1

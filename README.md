@@ -112,12 +112,12 @@ uv run pytest -q
 Terminal 1 — start the server:
 
 ```bash
-uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
+./run.sh
 ```
 
 Open <http://localhost:7860/setup> and fill in the candidate, role, resume (paste text or upload a
-PDF), optional JD/GitHub URL, and interviewer persona. Submitting compiles the rubric, stores the
-session, and sets the `voxeval_session_id` cookie before opening the interviewer.
+PDF), optional JD/GitHub URL, and interviewer persona. Submitting compiles the rubric, shows it for
+review, and opens the interview room once you choose **Start interview**.
 
 You can also prepare a session from the command line:
 
