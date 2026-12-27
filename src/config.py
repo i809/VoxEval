@@ -11,17 +11,32 @@ class Settings(BaseSettings):
     )
 
     google_api_key: str = ""
+    # Fast interactive path (evaluation/follow-up per turn). Measured on this
+    # machine: Groq qwen3.8-27b TTFT p50 ~0.49 s vs Gemini Flash-Lite ~2.1 s.
+    # Empty key disables it and the Gemini path below serves the turn.
     groq_api_key: str = ""
-
-    actor_model: str = "models/gemini-4-live"
+    groq_model: str = "qwen/qwen3.8-27b"
     planner_model: str = "gemini-3.5-flash-lite"
     grader_model: str = "gemini-3.8-flash"
     grader_fallback_model: str = "gemma-4-31b-it"
-    shadow_asr_model: str = "whisper-large-v3-turbo"
     local_embedding_model: str = "BAAI/bge-small-en-v1.5"
-
     db_path: str = "data/voxeval.db"
     reports_dir: str = "reports"
+
+    # Local voice: one Moonshine cache holds the STT model and the TTS voice.
+    voice_cache_dir: str = ""  # empty -> ~/.cache/moonshine_voice
+    stt_model_arch: str = "small_streaming"
+    stt_update_interval: float = 0.5
+    stt_keyterm_boost: float = 3.0
+    tts_language: str = "en_us"
+    # "groq": Orpheus cloud voice with local Piper fallback; "piper": local only.
+    tts_provider: str = "groq"
+    orpheus_model: str = "canopylabs/orpheus-v1-english"
+    orpheus_voice: str = "troy"
+    # amy-medium picked from the cached medium voices (prosody/pace measured
+    # in T055/T056; high/kokoro voices exceed real-time budget on this CPU).
+    tts_voice: str = "piper_en_US-amy-medium"
+    tts_speed: float = 0.95
 
     # Langfuse / OpenTelemetry observability
     langfuse_public_key: str = ""

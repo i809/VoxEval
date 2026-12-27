@@ -1,6 +1,8 @@
 import asyncio
+import json
 import re
 import sqlite3
+import time
 import httpx
 import trafilatura
 from google import genai
@@ -9,7 +11,7 @@ from google.genai.errors import APIError
 
 from src.config import settings
 from src.db import embed_texts_sync, save_session_sync, store_indexed_chunks_sync
-from src.schemas import CandidateProfile, InterviewPlan
+from src.schemas import CandidateProfile, InterviewPlan, InterviewQuestion
 
 ALLOWED_EXTS = (".py", ".ts", ".tsx", ".js", ".go", ".rs", ".java", ".cpp", ".md", ".sql")
 
@@ -105,6 +107,199 @@ async def _extract_sources(source_input: str) -> list[tuple[str, str]]:
     return [("candidate_input.md", stripped)]
 
 
+_STOPWORDS = {
+    "the", "and", "with", "for", "that", "this", "from", "into", "your", "you",
+    "are", "was", "were", "has", "have", "had", "not", "but", "all", "can",
+    "its", "it", "in", "on", "of", "to", "a", "an", "we", "they", "them",
+    "their", "our", "using", "used", "use", "when", "which", "while", "also",
+    "experience", "skills", "education", "summary", "resume", "email", "phone",
+    "linkedin", "github", "present", "engineer", "built", "building", "designed",
+    "designing", "implemented", "implementing", "developed", "developing", "created",
+    "creating", "engineered", "architected", "scaled", "deployed", "deploying",
+    "managed", "leading", "led", "improved", "reduced", "migrated", "integrated",
+    "automated", "worked", "working", "handled", "handling", "verified", "tested",
+    "testing", "analyzed", "trained", "training", "optimized", "optimizing",
+    "company", "base", "product", "products", "team", "teams", "systems", "system",
+}
+_QUESTION_FRAMES = (
+    "How did you approach the {focus} part of your recent work?",
+    "What was the hardest trade-off you ran into with {focus}?",
+    "How did you verify that your {focus} approach worked reliably?",
+    "What would you do differently with {focus} today?",
+)
+_TAG_RE = re.compile(r"\[[^\]\s]+\.[A-Za-z0-9]{1,6}\]\s*")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_URL_RE = re.compile(
+    r"(?:https?://|www\.)\S+|\b(?:linkedin|github|gitlab)\.com/\S+", re.I
+)
+_PHONE_RE = re.compile(r"\+?\d[\d\s().-]{7,}\d")
+_ACTION_RE = re.compile(
+    r"\b(built|designed|implemented|developed|created|engineered|led|migrated|"
+    r"optimized|improved|reduced|deployed|integrated|architected|used|handled|"
+    r"managed|worked|verified|tested|analyzed|trained|scaled|automated)\b",
+    re.I,
+)
+
+
+def _phone_repl(match: re.Match) -> str:
+    # Only strip phone-like runs (10+ digits), not years or date ranges.
+    return " " if sum(ch.isdigit() for ch in match.group(0)) >= 10 else match.group(0)
+
+
+def _sanitize(text: str) -> str:
+    """Remove source tags, contact PII, and URLs from chunk text."""
+    cleaned = _TAG_RE.sub(" ", str(text))
+    cleaned = _EMAIL_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _PHONE_RE.sub(_phone_repl, cleaned)
+    return " ".join(cleaned.split()).strip(" -–—*•,;|")
+
+
+def _clip(text: str, limit: int = 110) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut + "..." if cut else text[:limit]
+
+
+def _best_excerpt(content: str) -> tuple[str, float]:
+    """Pick the most substantive sanitized sentence from a chunk."""
+    text = _sanitize(content)
+    if not text:
+        return "", -1.0
+    best, best_score = "", -1.0
+    for raw in re.split(r"(?<=[.!?])\s+|\n+", text):
+        candidate = raw.strip(" -–—*•,;|")
+        words = re.findall(r"[A-Za-z][A-Za-z0-9+#.-]*", candidate)
+        if len(candidate) < 25 or len(words) < 5:
+            continue
+        score = min(len(candidate), 160) / 50.0
+        if _ACTION_RE.search(candidate):
+            score += 2.0
+        if score > best_score:
+            best, best_score = candidate, score
+    return _clip(best), best_score
+
+
+def _concepts(text: str, extra_stop: set[str] | None = None) -> list[str]:
+    counts: dict[str, int] = {}
+    skip = _STOPWORDS | (extra_stop or set())
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9+#-]{2,}", text):
+        word = token.lower()
+        if word in skip or len(word) < 4:
+            continue
+        counts[word] = counts.get(word, 0) + 1
+    ranked = sorted(counts, key=lambda w: (-counts[w], w))
+    return ranked[:3] or ["the work described"]
+
+
+def _fallback_plan(conn: sqlite3.Connection, session_id: str, profile: CandidateProfile) -> InterviewPlan:
+    """Deterministic local rubric from indexed chunks (planner unavailable)."""
+    rows = conn.execute(
+        "SELECT chunk_id, source_file, content FROM chunks WHERE session_id = ? ORDER BY chunk_id",
+        (session_id,),
+    ).fetchall()
+    if not rows:
+        rows = [(0, "fallback.txt", f"Candidate {profile.name} interviewing for {profile.role_title}.")]
+
+    name_stop = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", profile.name or "")}
+    scored: list[tuple[float, int, tuple, str]] = []
+    fallback_rows: list[int] = []
+    for idx, row in enumerate(rows):
+        excerpt, score = _best_excerpt(row[2])
+        if excerpt:
+            scored.append((score, idx, row, excerpt))
+        else:
+            fallback_rows.append(idx)
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    strong = [(row, excerpt) for score, _, row, excerpt in scored if score >= 2.0]
+    if len(strong) >= 3:
+        chosen = strong[:4]
+    else:
+        chosen = [(row, excerpt) for _, _, row, excerpt in scored[:4]]
+    if len(chosen) < 3:
+        for idx in fallback_rows:
+            if len(chosen) >= 3:
+                break
+            row = rows[idx]
+            chosen.append((row, _clip(_sanitize(row[2]))))
+
+    questions: list[InterviewQuestion] = []
+    used_topics: set[str] = set()
+
+    def build(n: int, row, excerpt: str) -> InterviewQuestion:
+        chunk_id, src_file, content = row
+        clean_excerpt = excerpt or _clip(_sanitize(content))
+        concepts = _concepts(clean_excerpt or _sanitize(content), extra_stop=name_stop)
+        focus = " and ".join(c for c in concepts if c != "the work described") or "your recent work"
+        source_topic = (
+            re.sub(r"[_-]+", " ", re.sub(r"^\[|\]$", "", str(src_file).rsplit(".", 1)[0])).strip().title()
+            or "Your experience"
+        )[:40]
+        topic = " ".join(concepts[:2]).title() if concepts != ["the work described"] else source_topic
+        if topic in used_topics and len(concepts) > 2:
+            topic = concepts[2].title()
+        if topic in used_topics:
+            topic = f"{topic} {n + 1}"
+        used_topics.add(topic)
+        slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_") or "topic"
+        return InterviewQuestion(
+            question_id=f"q{n + 1}_{slug}",
+            topic=topic[:40],
+            core_question=_QUESTION_FRAMES[n % len(_QUESTION_FRAMES)].format(focus=focus),
+            expected_concepts=concepts,
+            followup_probe="How did you verify that approach worked in practice?",
+            source_chunk_id=int(chunk_id),
+            evidence_signals=[],
+            followup_strategy=f"Probe for: {', '.join(concepts)}",
+            source_chunk_ids=[int(chunk_id)],
+        )
+
+    for n, (row, excerpt) in enumerate(chosen):
+        questions.append(build(n, row, excerpt))
+    k = len(questions)
+    while len(questions) < 3:
+        row, excerpt = chosen[k % len(chosen)] if chosen else (rows[k % len(rows)], "")
+        questions.append(build(k, row, excerpt))
+        k += 1
+
+    name = profile.name.strip() or "there"
+    return InterviewPlan(
+        candidate_name=profile.name,
+        role_title=profile.role_title,
+        context_summary="Local fallback plan (planner unavailable).",
+        questions=questions,
+        profile=profile,
+        opening_line=f"Hi {name}, thanks for joining. Let's get started.",
+    )
+
+
+async def _groq_planner(prompt: str) -> InterviewPlan:
+    """Structured planner via Groq JSON mode, validated against InterviewPlan."""
+    schema = json.dumps(InterviewPlan.model_json_schema())
+    full_prompt = (
+        f"{prompt}\n"
+        "Return ONLY one valid JSON object matching this JSON schema (no prose, no markdown):\n"
+        f"{schema}"
+    )
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            json={
+                "model": settings.groq_model,
+                "messages": [{"role": "user", "content": full_prompt}],
+                "temperature": 0.2,
+                "max_tokens": 4096,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        resp.raise_for_status()
+        raw = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+    return InterviewPlan.model_validate_json(raw)
+
+
 async def compile_interview_plan(
     conn: sqlite3.Connection,
     session_id: str,
@@ -168,47 +363,104 @@ SOURCE MATERIAL (with chunk_ids):
 
 INSTRUCTIONS:
 1. Create exactly 4 high-signal technical questions grounded directly in the candidate's own architecture, code decisions, resume, or the role requirements. Never invent topics outside the focus list. Each question must be a REAL-WORLD scenario from their experience ("how did you handle X in your system", "how would you apply that to production"), not abstract trivia. Set `question_intent` to the practical skill being tested.
-2. Keep `core_question` and `followup_probe` natural, spoken English only, and concise (max 2 sentences). Write them the way a warm senior engineer would actually speak — no robotic phrasing.
+2. Keep `core_question` and `followup_probe` natural, spoken English only, and concise (max 2 sentences). Write them the way a warm senior engineer would actually speak — contractions, no robotic phrasing. `core_question` must contain exactly ONE question, focused on a single topic, at most 30 words: no compound asks ("how did you implement X and handle Y?"), no preamble clauses before the question (no "You mentioned achieving…; what…?"). Expand every acronym on first use ("SSRF (server-side request forgery)"), and never paste code identifiers or raw config keys into spoken text.
 3. Cite the exact `source_chunk_id` integer from the material above for each question, and list supporting chunk ids in `source_chunk_ids`.
-4. Add 1-3 `evidence_signals` (concrete phrases that would indicate a strong answer) and a short `followup_strategy` explaining what a good follow-up should probe.
-5. Write `opening_line`: a warm 1-2 sentence greeting that names the candidate, their role, and the topics you'll cover.
+4. Add 1-3 `evidence_signals` (concrete phrases that would indicate a strong answer) and a short `followup_strategy` explaining what a good follow-up should probe. For each question, `expected_concepts` must be 2-4 concrete, concise items that are each directly needed to answer that exact `core_question` (no concept that the question never asks about); include valid alternative mechanisms when several answers are correct. `followup_probe` targets exactly one of those concepts. Never write impossible or absolute claims ("zero latency", "no audio ever leaves the process") unless the source material proves them.
+5. Write `opening_line`: ONE short warm sentence (max 15 words) that greets the candidate by name and gets out of the way. No "dive into", no topic list, no "today we are going to".
 6. Populate `profile` with the candidate details given above.
 """
 
-    client = _get_genai_client()
     response = None
-    for attempt in range(3):
+    chosen_model: str | None = None
+    models: list[str] = []
+    for model in (settings.planner_model, settings.grader_fallback_model):
+        if model and model not in models:
+            models.append(model)
+    last_exc: Exception | None = None
+    client = None
+    try:
+        client = _get_genai_client()
+    except Exception as exc:
+        last_exc = exc
+        logger.warning(f"Gemini planner unavailable ({exc})")
+    if client is not None:
+        for model in models:
+            for attempt in range(2):
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=model,
+                        contents=prompt,
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": InterviewPlan,
+                        },
+                    )
+                    chosen_model = model
+                    break
+                except APIError as exc:
+                    last_exc = exc
+                    if exc.code in (500, 502, 503, 504) and attempt < 1:
+                        delay = 2 ** attempt
+                        logger.warning(
+                            f"Planner model {model} returned {exc.code}; retrying in {delay}s."
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    break
+            if response is not None:
+                break
+
+    plan: InterviewPlan | None = None
+    if response is not None:
         try:
-            response = await client.aio.models.generate_content(
-                model=settings.planner_model,
-                contents=prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": InterviewPlan,
-                },
+            plan = InterviewPlan.model_validate_json(response.text)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(f"Planner model {chosen_model} returned invalid plan JSON ({exc})")
+    if plan is None and settings.groq_api_key:
+        groq_label = f"groq:{settings.groq_model}"
+        models.append(groq_label)
+        started = time.perf_counter()
+        try:
+            plan = await asyncio.wait_for(_groq_planner(prompt), timeout=45.0)
+            chosen_model = groq_label
+            logger.info(
+                f"planner groq_ms={(time.perf_counter() - started) * 1000:.0f}"
             )
-            break
-        except APIError as exc:
-            if exc.code in (500, 502, 503, 504) and attempt < 2:
-                delay = 2 ** attempt
-                logger.warning(
-                    f"Planner model returned {exc.code}; retrying in {delay}s "
-                    f"(attempt {attempt + 1}/3)."
-                )
-                await asyncio.sleep(delay)
-                continue
-            raise
-    plan = InterviewPlan.model_validate_json(response.text)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(f"Groq planner failed ({exc}); using local fallback plan")
+
+    if plan is None or chosen_model != settings.planner_model:
+        from src.observability import observability
+
+        await observability.emit(
+            conn,
+            session_id,
+            "planner_fallback",
+            {"chosen_model": chosen_model, "models": models},
+            counter="planner_fallback.total",
+        )
+
+    if plan is None:
+        logger.warning(f"All planner models unavailable ({last_exc}); building local fallback plan")
+        plan = _fallback_plan(conn, session_id, profile)
+    elif chosen_model != settings.planner_model:
+        logger.warning(f"Planner fallback model used: {chosen_model}")
 
     # Ensure the structured profile and persona survive even if the planner omitted them.
     plan.profile = profile
     plan.candidate_name = profile.name or candidate_name
     plan.role_title = profile.role_title or role_title
     if not plan.opening_line:
-        plan.opening_line = (
-            f"Hi {profile.name}, thanks for joining. I'll be focusing on "
-            f"{', '.join(q.topic for q in plan.questions)} today. Let's start."
-        )
+        topics = list(dict.fromkeys(q.topic for q in plan.questions if q.topic))
+        if topics:
+            plan.opening_line = (
+                f"Hi {profile.name}, thanks for joining. I'll be focusing on "
+                f"{', '.join(topics)} today. Let's start."
+            )
+        else:
+            plan.opening_line = f"Hi {profile.name}, thanks for joining. Let's get started."
     for question in plan.questions:
         if not question.source_chunk_ids:
             question.source_chunk_ids = [question.source_chunk_id]

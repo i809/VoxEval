@@ -62,7 +62,6 @@ def prepare_session() -> str:
             "candidate_name": "Smoke Candidate",
             "role_title": "Backend Engineer",
             "resume_text": "Built a Raft-backed KV store with fsync-batched WAL and snapshot compaction.",
-            "profile": {"voice": "Charon"},
         },
     )
     if status != 200 or not body.get("session_id"):
@@ -70,12 +69,13 @@ def prepare_session() -> str:
     return body["session_id"]
 
 
-def wait_for_text(text: str, timeout: int = 60) -> str:
+def wait_eval(expression: str, needle: str, timeout: int = 120) -> str:
+    """Poll a DOM expression until it contains the needle (snapshots omit static text)."""
     deadline = time.time() + timeout
     last = ""
     while time.time() < deadline:
-        last = ab("snapshot", "-i", "-c")
-        if text.lower() in last.lower():
+        last = ab("eval", expression)
+        if needle.lower() in last.lower():
             return last
         time.sleep(2)
     return last
@@ -121,23 +121,32 @@ def main() -> None:
         ab("connect", str(CDP_PORT))
         ab("open", f"{BASE}/setup")
         ab("eval", f"document.cookie='voxeval_session_id={session_id}; path=/'")
-        ab("open", f"{BASE}/prebuilt/")
-        time.sleep(4)  # let the prebuilt client finish initializing
-        snapshot = ab("snapshot", "-i", "-c")
-        failures += not check("UI renders", "Pipecat Playground" in snapshot)
-        failures += not check("Connect button present", "Connect" in snapshot)
+        ab("open", f"{BASE}/interview/{session_id}")
+        heading = wait_eval("document.querySelector('h1').textContent", "Interview room", 30)
+        failures += not check(
+            "Interview room renders", "interview room" in heading.lower()
+        )
 
-        ab("find", "role", "button", "click", "--name", "Connect")
-        connected = wait_for_text("Disconnect")
-        failures += not check("WebRTC connected", "Disconnect" in connected)
+        ab("find", "role", "button", "click", "--name", "Join interview")
+        status = wait_eval(
+            "document.getElementById('status').textContent", "Connected", 120
+        )
+        failures += not check("WebRTC connected", "connected" in status.lower(), status)
 
-        convo = ab("snapshot", "-i", "-c")
-        failures += not check("Bot audio active", "Bot Audio" in convo)
+        transcript = wait_eval(
+            "document.getElementById('transcript').innerText", "interviewer", 90
+        )
+        failures += not check(
+            "Bot turn recorded", "interviewer" in transcript.lower()
+        )
 
-        ab("find", "role", "button", "click", "--name", "Disconnect")
-        time.sleep(3)
-        final = ab("snapshot", "-i", "-c")
-        failures += not check("Disconnected cleanly", "Connect" in final)
+        ab("find", "role", "button", "click", "--name", "End interview")
+        ready = wait_eval(
+            "document.getElementById('status').textContent", "Scorecard ready", 180
+        )
+        failures += not check(
+            "Scorecard generated", "scorecard ready" in ready.lower(), ready
+        )
     except Exception as exc:
         print(f"[FAIL] smoke run: {exc}")
         failures += 1

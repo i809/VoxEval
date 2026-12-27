@@ -1,10 +1,10 @@
-# VoxEval — Full-Duplex AI Technical Interviewer
+# VoxEval — Cascade Voice AI Technical Interviewer
 
-VoxEval is a low-latency, full-duplex AI technical interviewer for Linux. It replaces the slow
-`STT → RAG → LLM → TTS` cascade with a native speech-to-speech voice actor (`Gemini Live`) that
-calls local, non-blocking tools for codebase retrieval and interview state transitions. A shadow
-ASR path transcribes candidate turns for evidence-cited post-call grading — without introducing
-a supervisor HTTP race condition into the real-time audio loop.
+VoxEval is a low-latency AI technical interviewer for Linux. The voice layer is a fully local
+cascade: streaming STT (`Moonshine`) → Smart Turn end-of-turn detection → a `LangGraph` interview
+FSM → local TTS (`Piper` voices through the Moonshine engine). The graph owns every transition,
+retrieves grounding from a local hybrid RAG index, and the same final transcripts that drive the
+conversation are recorded as the single authoritative transcript for post-call grading.
 
 ## Architecture
 
@@ -14,49 +14,56 @@ Execution is split into three decoupled planes:
    resume/JD text; chunk it; compute 384-d ONNX embeddings locally (`fastembed`, CPU); store
    lexical (`FTS5`) and vector (`sqlite-vec`) indexes in one SQLite WAL database; compile a
    structured 4-question rubric with a small planner model.
-2. **Fast Audio & Tool-Driven FSM Plane (real-time WebRTC)** — stream bidirectional Opus/PCM
-   audio between the browser and `Gemini Live` over Pipecat's `SmallWebRTCTransport`. `Gemini Live`
-   handles prosody, backchanneling, and barge-in natively and drives the FSM through two local
-   tools: `search_codebase` (hybrid RAG, <25 ms) and `advance_question` (in-memory state + next
-   question rubric).
-3. **VAD-Aligned Shadow ASR & Post-Call Evaluation Plane (async)** — buffer candidate audio only
-   between Silero VAD turn boundaries (with a ~300 ms pre-speech ring buffer), transcribe each
-   turn with Groq `whisper-large-v3-turbo`, and on disconnect grade the full transcript against
-   the rubric and retrieved chunks into a JSON + Markdown scorecard.
+2. **Fast Audio & FSM Plane (real-time WebRTC)** — stream bidirectional Opus/PCM audio between
+   the browser and the server over Pipecat's `SmallWebRTCTransport`. Silero VAD segments speech,
+   Moonshine streaming STT produces partials and a finalized transcript, Smart Turn decides when
+   the candidate is done, and the orchestrator sends the answer to the LangGraph FSM. The graph
+   either asks a generated follow-up, redirects, or advances; the next question is spoken
+   verbatim through local TTS. Barge-in cancels the TTS stream immediately.
+3. **Single-Transcript Evaluation Plane (on disconnect)** — the candidate's finalized STT turns,
+   the bot's exact spoken text, and interruption markers are the only transcript; grade it
+   against the rubric and retrieved chunks into a JSON + Markdown scorecard.
 
 ```
-Browser ──WebRTC/Opus──▶ SmallWebRTCTransport ──▶ VADProcessor
-                                                   ├─▶ [ Gemini Live + tools ] ──▶ speech
-                                                   └─▶ [ VADTurnTranscriber ] ──▶ Groq Whisper
-                                                                                      │
-     pre-flight ingest ─▶ SQLite (FTS5 + sqlite-vec) ◀── search_codebase()           │
-                                                                                      ▼
-                                                                    evaluator ──▶ reports/<id>.{json,md}
+Browser ──WebRTC/Opus──▶ SmallWebRTCTransport ──▶ VADProcessor ──▶ Moonshine streaming STT
+                                                                          │
+   pre-flight ingest ─▶ SQLite (FTS5 + sqlite-vec) ◀── hybrid_search() ◀──┤
+                                                                          ▼
+                                                        UserTurnProcessor (Smart Turn)
+                                                                          │
+                                                     InterviewOrchestrator ◀──▶ LangGraph FSM
+                                                                          │
+                                                     local TTS (Piper via Moonshine) ──▶ speech
+                                                                          │
+                                                     evaluator ──▶ reports/<id>.{json,md}
 ```
 
-The real-time voice actor is still Gemini Live over Pipecat, but interview state, answer
-evaluation, and grounded follow-up generation now run in a **LangGraph** control plane with a
-durable SQLite checkpointer. The graph is the **sole owner of the FSM**: `bot.py` mirrors the
-current question index for fast tool responses, but every transition is committed by the graph.
-A follow-up is terminal for its question — the candidate is never advanced before answering it.
-**Langfuse** Cloud receives Pipecat turn traces (OTEL/HTTP) and graph node spans (LangChain
-callback), with PII redacted by default.
+The voice stack is local: Pipecat drives the pipeline, Moonshine does streaming STT, and Piper
+voices are synthesized through the Moonshine TTS engine. Interview state, answer evaluation, and
+grounded follow-up generation run in a **LangGraph** control plane with a durable SQLite
+checkpointer. The graph is the **sole owner of the FSM**: the orchestrator mirrors the current
+question index, but every transition is committed by the graph. A follow-up is terminal for its
+question — the candidate is never advanced before answering it. **Langfuse** Cloud receives
+Pipecat turn traces (OTEL/HTTP) and graph node spans (LangChain callback), with PII redacted by
+default.
 
 See [`RUNBOOK.md`](RUNBOOK.md) for step-by-step run instructions, [`UI_TESTING.md`](UI_TESTING.md)
-for the browser test matrix, and [`project_details.txt`](project_details.txt) for the full design
-document, schemas, and the updated architecture section.
+for the browser test matrix, and
+[`VoxEval — Architecture, Stack and Build Plan (Cascade, Local v1).md`](VoxEval%20%E2%80%94%20Architecture%2C%20Stack%20and%20Build%20Plan%20(Cascade%2C%20Local%20v1).md)
+for the current design. `project_details.txt` is kept as the pre-cascade historical design.
 
 ## Tech stack
 
 | Layer | Component |
 | --- | --- |
 | Runtime / server | Python 3.12, FastAPI, Uvicorn, `uv` |
-| Voice pipeline | Pipecat 1.17 (`webrtc`, `google`, `silero`) |
+| Voice pipeline | Pipecat 1.17 (`webrtc`, `silero`) |
 | Browser client | `pipecat-ai-small-webrtc-prebuilt` (`/prebuilt/`) |
-| Voice actor | `models/gemini-4-live` (speech-to-speech + native tools) |
+| Streaming STT | Moonshine `small-streaming` (`moonshine-voice`), keyterm-biased |
+| Turn detection | Silero VAD + Pipecat Smart Turn v3 |
+| TTS | Piper `en_US-lessac-medium` through the Moonshine TTS engine |
 | Local embeddings | `BAAI/bge-small-en-v1.5` via `fastembed` ONNX (CPU, 384-d) |
 | Hybrid retrieval | SQLite 3 (WAL + FTS5 + sqlite-vec), Reciprocal Rank Fusion |
-| Shadow ASR | Groq `whisper-large-v3-turbo` |
 | Planner / grader | `gemini-3.5-flash-lite` / `gemini-3.8-flash` (fallback `gemma-4-31b-it`) |
 
 ## Prerequisites (Linux / Debian / Kali)
@@ -78,12 +85,13 @@ cp .env.example .env          # then fill in your API keys
 
 ```env
 GOOGLE_API_KEY="AIza..."
-GROQ_API_KEY="gsk_..."
 ```
 
 Model names and paths default to the values in `.env.example`; override them there if needed.
 The local ONNX embedding model (~130 MB) is downloaded once into `~/.cache/fastembed` on first
-use. `data/` and `reports/` are created automatically and are git-ignored.
+use. The Moonshine STT model and Piper voice are provisioned once into `~/.cache/moonshine_voice`
+at startup (never during a call). `data/` and `reports/` are created automatically and are
+git-ignored.
 
 ## Verify the stack
 
@@ -108,8 +116,8 @@ uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
 ```
 
 Open <http://localhost:7860/setup> and fill in the candidate, role, resume (paste text or upload a
-PDF), optional JD/GitHub URL, interviewer persona, and voice. Submitting compiles the rubric,
-stores the session, and sets the `voxeval_session_id` cookie before opening the interviewer.
+PDF), optional JD/GitHub URL, and interviewer persona. Submitting compiles the rubric, stores the
+session, and sets the `voxeval_session_id` cookie before opening the interviewer.
 
 You can also prepare a session from the command line:
 
@@ -119,8 +127,7 @@ curl -X POST "http://localhost:7860/api/prepare" \
   -d '{
     "candidate_name": "Nina Patel",
     "role_title": "Senior Backend Engineer",
-    "resume_text": "Built a Raft-backed KV store in Rust...",
-    "profile": {"voice": "Aoede"}
+    "resume_text": "Built a Raft-backed KV store in Rust..."
   }'
 ```
 
@@ -136,10 +143,10 @@ probe. Click **Disconnect** when finished; the scorecard is generated within a f
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Redirect to `/setup` (no session) or `/prebuilt/` (prepared) |
+| `GET` | `/` | Redirect to `/setup` (preparation screen) |
 | `GET` | `/setup` | Candidate/job/voice form with PDF resume upload |
 | `POST` | `/api/upload` | Extract text from a PDF resume (≤10 MB, selectable text) |
-| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo + `profile.voice`; returns `session_id` + rubric |
+| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo; returns `session_id` + rubric |
 | `POST` | `/start` | Prebuilt-client handshake; requires a prepared session, returns `{"sessionId": "..."}` |
 | `POST` | `/sessions/{session_id}/api/offer` | WebRTC SDP offer used by the prebuilt client |
 | `PATCH` | `/sessions/{session_id}/api/offer` | Trickle ICE candidates used by the prebuilt client |
@@ -158,16 +165,18 @@ written to `reports/<session_id>.json` and `reports/<session_id>.md`.
 
 ## Voice and language
 
-The interviewer speaks English only (`language="en-US"`). Choose a Gemini Live voice on `/setup`
-(Charon, Puck, Kore, Fenrir, Aoede, Leda, Orus, Zephyr); the choice is stored in the session plan
-and applied when the Pipecat pipeline starts.
+The interviewer speaks English only. Speech recognition is Moonshine streaming STT
+(`STT_MODEL_ARCH`, default `small_streaming`) and speech synthesis is a Piper voice
+(`TTS_VOICE`, default `piper_en_US-lessac-medium`) rendered by the Moonshine TTS engine; both are
+configured in `.env` and warmed at startup. Barge-in is detected by VAD and cancels the current
+reply at the next audio chunk.
 
 ## Observability
 
 `GET /observe` shows live process counters and per-session quality signals. Per-session metrics
-include turn end-to-end latency (graph evaluation + shadow ASR), barge-in count, early
-terminations, follow-up rate, ASR failures, rubric coverage, grader fallbacks, degraded-report
-rate, and the fraction of
+include turn end-to-end latency (STT final + graph evaluation + TTS first audio), barge-in count,
+early terminations, follow-up rate, ASR failures, rubric coverage, grader fallbacks,
+degraded-report rate, and the fraction of
 scorecard evidence quotes that appear verbatim in the candidate transcript. Events are persisted
 in SQLite and mirrored to Langfuse when tracing is enabled.
 
@@ -197,8 +206,10 @@ src/
   schemas.py       Pydantic contracts (plan, FSM, report)
   db.py            WAL/fts5/vec schema, ONNX embeddings, hybrid RRF search
   preflight.py     source ingestion + rubric planner
-  transcriber.py   VAD-bounded shadow ASR buffer
-  bot.py           Pipecat WebRTC + Gemini Live + graph-backed tools
+  voice/           local streaming STT, TTS, model cache/provisioning
+  orchestrator.py  FSM bridge: speaks graph moves verbatim, barge-in, turns
+  recorder.py      single authoritative transcript (candidate, bot, interruptions)
+  bot.py           Pipecat WebRTC pipeline wiring
   graph/           LangGraph control plane (sole FSM owner)
   observability.py counters, timing percentiles, session signals
   evaluator.py     evidence-cited grader with model fallback

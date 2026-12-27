@@ -17,6 +17,7 @@ def build_graph(saver):
     builder.add_node("evaluate_answer", nodes.evaluate_answer)
     builder.add_node("generate_followup", nodes.generate_followup)
     builder.add_node("decide_transition", nodes.decide_transition)
+    builder.add_node("answer_meta", nodes.answer_meta)
 
     builder.add_edge(START, "load_context")
     builder.add_conditional_edges(
@@ -26,6 +27,7 @@ def build_graph(saver):
             "evaluate_answer": "evaluate_answer",
             "decide_transition": "decide_transition",
             "select_question": "select_question",
+            "answer_meta": "answer_meta",
         },
     )
     builder.add_edge("evaluate_answer", "generate_followup")
@@ -36,6 +38,7 @@ def build_graph(saver):
         {"select_question": "select_question", END: END},
     )
     builder.add_edge("select_question", END)
+    builder.add_edge("answer_meta", END)
     return builder.compile(checkpointer=saver)
 
 

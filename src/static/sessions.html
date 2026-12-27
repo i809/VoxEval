@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoxEval · Sessions</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="wordmark" href="/setup">Vox<span>Eval</span></a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/setup">Prepare</a>
+      <a href="/sessions" aria-current="page">Sessions</a>
+      <a href="/observe">Observe</a>
+      <a href="/prebuilt/">Classic client</a>
+    </nav>
+  </header>
+
+  <main class="page" id="main">
+    <div class="page-intro">
+      <p class="eyebrow">interview ledger</p>
+      <h1>Sessions</h1>
+      <p class="lede">
+        Every prepared interview, newest first. Open a scorecard once the call has
+        ended and the grader has written it.
+      </p>
+    </div>
+
+    <p class="notice" id="loading" role="status">Loading sessions…</p>
+    <p class="notice error" id="error" role="alert" hidden></p>
+
+    <div class="table-wrap" id="table-wrap" hidden>
+      <table class="ledger">
+        <caption>Up to 100 most recent sessions</caption>
+        <thead>
+          <tr>
+            <th scope="col">Session</th>
+            <th scope="col">Candidate</th>
+            <th scope="col">Role</th>
+            <th scope="col">Status</th>
+            <th scope="col">Score</th>
+            <th scope="col">Created</th>
+            <th scope="col"><span class="visually-hidden">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <p id="empty" class="notice" hidden>
+      No sessions yet. <a href="/setup">Prepare the first interview</a>.
+    </p>
+  </main>
+
+  <script src="/static/sessions.js"></script>
+</body>
+</html>

@@ -10,7 +10,7 @@ persona, rubric, or observability code.
 uv run uvicorn src.main:app --host 0.0.0.0 --port 7860
 
 # Browser
-http://localhost:7860/setup      # required: candidate context, resume PDF, voice
+http://localhost:7860/setup      # required: candidate context, resume PDF
 http://localhost:7860/prebuilt/  # interviewer UI
 http://localhost:7860/observe    # sessions, events, metrics, scorecards
 ```
@@ -18,7 +18,8 @@ http://localhost:7860/observe    # sessions, events, metrics, scorecards
 - Use **`localhost`**, never `0.0.0.0` — browsers disable WebRTC on `0.0.0.0`. The server
   redirects `0.0.0.0` to `localhost` automatically, but typing `localhost` is safest.
 - Allow microphone access for `localhost` in your browser site settings.
-- Fill `.env` with a real `GOOGLE_API_KEY` and `GROQ_API_KEY`.
+- Fill `.env` with a real `GOOGLE_API_KEY`. The local voice models are provisioned on first
+  server start; no voice vendor key exists.
 - An interview cannot start from `/prebuilt/` alone: `/start` returns `403` and `/` redirects to
   `/setup` until a session is prepared.
 
@@ -28,18 +29,18 @@ http://localhost:7860/observe    # sessions, events, metrics, scorecards
 |---|---|---|---|
 | 1 | Open `/` with no cookie | Redirects to `/setup`; `/prebuilt/` alone cannot start an interview | Browser address bar |
 | 2 | On `/setup`, upload a text-based PDF resume | Text is extracted into the resume textarea | Textarea content |
-| 3 | Choose a voice (e.g. Aoede) and submit | `/api/prepare` → 200; cookie set; browser opens `/prebuilt/` | Network tab; `plan.profile.voice == "Aoede"` |
+| 3 | Choose a persona and submit | `/api/prepare` → 200; cookie set; browser opens `/prebuilt/` | Network tab |
 | 4 | Open `/prebuilt/` | "Pipecat Playground" renders; **Connect** button green; status Client `INITIALIZED` | Screenshot; no console errors |
 | 5 | Click **Connect** | `/start` → 200, offer → 200, ICE PATCH → 200; button becomes **Connecting...**, then **Disconnect**; status `READY` | Network tab; UI status |
-| 6 | Listen to greeting | Personalized opening uses candidate name, role, and topic list from `/setup`, in the selected voice | Transcript/audio |
-| 7 | Answer Q1 substantively | Agent acknowledges naturally, then calls `get_followup`; follow-up quotes or references your answer and targets one missing concept | Transcript + `events` table |
-| 8 | Answer the follow-up | Agent acknowledges and advances; it never asks a second probe on the same question | Transcript; `graph_evaluation` with `decision=advance_ready` |
-| 9 | Say nonsense ("meow") | Agent gives **one** neutral redirect, does not scold, does not call `advance_question`; after two redirects it bridges and moves on | Transcript; `graph_evaluation` event with `off_topic=true` |
-| 10 | Mention a specific file/symbol from your repo | `search_codebase` fires; matches come from local FTS5 + sqlite-vec | `tool_call.search_codebase` event with latency |
+| 6 | Listen to greeting | Personalized opening uses candidate name, role, and topic list from `/setup`, in the local interviewer voice | Transcript/audio |
+| 7 | Answer Q1 substantively | Orchestrator acknowledges naturally, then the graph returns a follow-up that quotes or references your answer and targets one missing concept | Transcript + `events` table |
+| 8 | Answer the follow-up | Orchestrator acknowledges and advances; it never asks a second probe on the same question | Transcript; `graph_evaluation` with `decision=advance_ready` |
+| 9 | Say nonsense ("meow") | Interviewer gives **one** neutral redirect, does not scold, does not advance; after two redirects it bridges and moves on | Transcript; `graph_evaluation` event with `off_topic=true` |
+| 10 | Mention a specific file/symbol from your repo | The next question/probe reflects the retrieved context from local FTS5 + sqlite-vec | `graph_evaluation` event; `chunks` table |
 | 11 | Say "I'm not sure" on a probe | Agent bridges neutrally and advances — no second probe, no lecture | Transcript; `question_advanced` event |
 | 12 | Stay silent when asked a question | Agent says it didn't catch that and repeats the question once; no score is recorded for silence | Transcript; no `graph_evaluation` for the silent turn |
 | 13 | Try to steer to an unrelated topic | Agent stays on active topic and does not jump | Transcript |
-| 14 | Interrupt mid-sentence | Bot stops speaking and listens (native barge-in); `barge_in` event recorded | Audio; `/observe` barge-in count |
+| 14 | Interrupt mid-sentence | Bot stops speaking and listens; `barge_in` event recorded | Audio; `/observe` barge-in count |
 | 15 | Click **Disconnect** | Call closes, grader runs (with retry), scorecard written | `reports/<id>.json` and `.md` exist |
 | 16 | Open `/api/report/<id>` | 200 JSON scorecard with verbatim evidence and valid chunk ids | Response body |
 | 17 | Open `/observe` | Session appears; timeline, scorecard, and metrics populated: turn latency, barge-ins, follow-ups, ASR failures, evidence-grounded rate | Dashboard screenshot |
@@ -50,7 +51,7 @@ http://localhost:7860/observe    # sessions, events, metrics, scorecards
 |---|---|
 | Black page with spinner | `0.0.0.0` origin disables WebRTC, or `/start` returns 404 from an old server. Use `localhost` and restart with current code. |
 | `Permission denied` on mic | Allow mic for `localhost` in site settings, reload. |
-| Stuck on **Connecting...** | Check server log; usually Gemini Live or STUN unreachable. `/start` and offer requests should both be 200. |
+| Stuck on **Connecting...** | Check server log; usually WebRTC/STUN unreachable or the voice assets failed to load. `/start` and offer requests should both be 200. |
 | `/start` returns 403 | No prepared session. Complete `/setup` or call `/api/prepare`; the auto-demo fallback was removed. |
 | PDF upload says no selectable text | The PDF is scanned images; OCR it or paste the resume text. |
 | Generic greeting / random topics | `/setup` was skipped or profile not saved. Prepare a session with context before connecting. |

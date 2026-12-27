@@ -19,8 +19,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 source "$HOME/.local/bin/env"
 ```
 
-You need Python 3.12 (the repo pins it in `.python-version`), a Google AI Studio API key, and a
-Groq API key. `uv` downloads the correct interpreter automatically.
+You need Python 3.12 (the repo pins it in `.python-version`) and a Google AI Studio API
+key. The voice models (Moonshine STT + Piper voice) are downloaded once on first startup into
+`~/.cache/moonshine_voice` and then run fully offline. `uv` downloads the correct interpreter
+automatically.
 
 ---
 
@@ -47,7 +49,6 @@ Edit `.env` and fill in at minimum:
 
 ```env
 GOOGLE_API_KEY="AIza..."
-GROQ_API_KEY="gsk_..."
 ```
 
 The other model names and paths already have working defaults. `.env` is git-ignored — never
@@ -60,7 +61,7 @@ commit it.
 ```bash
 # Unit / integration tests (external APIs are mocked)
 uv run pytest -q
-# Expected: 17 passed
+# Expected: 21 passed
 
 # Real local ONNX embeddings + FTS5 triggers + sqlite-vec hybrid RAG
 uv run python scripts/verify.py
@@ -72,7 +73,8 @@ uv run python scripts/evaluate.py
 ```
 
 On the very first run the embedding model (`BAAI/bge-small-en-v1.5`, ~130 MB) downloads into
-`~/.cache/fastembed`, then is cached permanently.
+`~/.cache/fastembed`, and the first server start provisions the voice models into
+`~/.cache/moonshine_voice`; both are cached permanently and the interview itself never downloads.
 
 ---
 
@@ -100,7 +102,7 @@ Open **http://localhost:7860/setup** and fill in:
 - candidate name and target role (required),
 - resume — paste text or upload a PDF (selectable text, ≤10 MB; scanned PDFs need OCR first),
 - optional job description and GitHub repository URL,
-- interviewer persona and voice (Charon, Puck, Kore, Fenrir, Aoede, Leda, Orus, Zephyr).
+- interviewer persona.
 
 Submitting compiles the rubric, stores the session, and sets the `voxeval_session_id` cookie.
 An interview cannot start without this step: `/start` returns `403` and `/` redirects to `/setup`.
@@ -113,12 +115,11 @@ curl -X POST "http://localhost:7860/api/prepare" \
   -d '{
     "candidate_name": "Nina Patel",
     "role_title": "Senior Backend Engineer",
-    "resume_text": "Built a Raft-backed KV store in Rust...",
-    "profile": {"voice": "Aoede"}
+    "resume_text": "Built a Raft-backed KV store in Rust..."
   }'
 ```
 
-The response contains a `session_id` and the four generated questions. Save the `session_id` —
+The response contains a `session_id` and the generated questions (3–5). Save the `session_id` —
 you will need it to fetch the scorecard.
 
 ---
@@ -131,12 +132,13 @@ you will need it to fetch the scorecard.
    `localhost` automatically, but typing `localhost` directly is the most reliable path.
    `localhost` is a secure WebRTC origin, so no HTTPS is needed locally.
 2. Allow microphone access when prompted.
-3. Click **Connect**. The button changes to **Connecting...** while WebRTC and Gemini Live
-   negotiate, then to **Disconnect**, and the interviewer greets you and asks Question 1.
+3. Click **Connect**. The button changes to **Connecting...** while WebRTC negotiates, then to
+   **Disconnect**, and the interviewer greets you and asks Question 1.
 4. Answer out loud. To test specific behaviours:
-   - **Barge-in:** interrupt the interviewer mid-sentence.
-   - **Codebase grounding:** mention a specific file/concept from your repo; the interviewer
-     calls `search_codebase` (local hybrid RAG, <25 ms).
+   - **Barge-in:** interrupt the interviewer mid-sentence; playback stops and the interruption is
+     recorded.
+   - **Codebase grounding:** mention a specific file/concept from your repo; the next question or
+     probe is grounded in the local hybrid retrieval results.
    - **Max-1 follow-up:** answer a probe with *"I'm not sure"* — the interviewer bridges and
      advances without lecturing.
 5. Click **Disconnect** when finished. Post-call grading starts automatically.
@@ -168,16 +170,19 @@ generated locally from the recorded FSM outcomes so a report is always produced.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/` | Redirect to `/setup` (no session) or `/prebuilt/` (prepared) |
-| `GET` | `/setup` | Candidate/job/voice form with PDF upload |
+| `GET` | `/` | Redirect to `/setup` (preparation screen) |
+| `GET` | `/setup` | Candidate/job form with PDF upload |
 | `POST` | `/api/upload` | Extract text from a PDF resume |
-| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo + `profile.voice` |
+| `POST` | `/api/prepare` | Ingest candidate/role/resume/JD/repo and compile the rubric |
 | `POST` | `/start` | Prebuilt-client handshake (requires prepared session) |
 | `POST` | `/sessions/{session_id}/api/offer` | Prebuilt WebRTC SDP offer |
 | `PATCH` | `/sessions/{session_id}/api/offer` | Prebuilt trickle ICE |
 | `POST` | `/api/offer` | Legacy signaling route |
 | `PATCH` | `/api/offer` | Legacy trickle ICE |
 | `GET` | `/api/report/{session_id}` | Generated JSON scorecard |
+| `GET` | `/api/health` | Server, database and local-voice readiness |
+| `GET` | `/api/metrics` | Prometheus counters and timings |
+| `GET` | `/observe` | Live observability dashboard |
 
 Interactive API docs: **http://localhost:7860/docs**
 

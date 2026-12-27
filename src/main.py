@@ -7,6 +7,8 @@ import uuid
 from aiortc.sdp import candidate_from_sdp
 from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from loguru import logger
 from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
 from pipecat_ai_small_webrtc_prebuilt.frontend import SmallWebRTCPrebuiltUI
 
@@ -19,6 +21,7 @@ from src.langfuse_utils import record_score
 from src.observability import observability
 from src.preflight import compile_interview_plan
 from src.schemas import InterviewPlan, PrepareRequest
+from src.voice.assets import VoiceAssetsMissing, prepare_voice_assets, resolve_stt_model
 
 db_conn = get_db()
 init_schema(db_conn)
@@ -28,17 +31,31 @@ pcs_map: dict[str, SmallWebRTCConnection] = {}
 bot_done_events: dict[str, asyncio.Event] = {}
 report_started_sessions: set[str] = set()
 
+# The local voice models are sized for one interview at a time.
+MAX_CONCURRENT_INTERVIEWS = 1
+active_calls: dict[str, str] = {}  # pc_id -> session_id
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Warm up local ONNX embedding model at startup so first search takes <20 ms
     await asyncio.to_thread(get_embedder)
+    # Provision and warm the local voice models once, so a call never downloads.
+    try:
+        await asyncio.to_thread(prepare_voice_assets)
+    except Exception as exc:
+        logger.error(f"Local voice assets are not ready: {exc}")
     yield
     for pc in list(pcs_map.values()):
         await pc.disconnect()
 
 
 app = FastAPI(title="VoxEval Full-Duplex Technical Interviewer", lifespan=lifespan)
+app.mount(
+    "/static",
+    StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")),
+    name="static",
+)
 app.mount("/prebuilt", SmallWebRTCPrebuiltUI)
 
 
@@ -62,10 +79,10 @@ async def redirect_zero_dot_zero_host(request, call_next):
 
 
 @app.get("/")
-async def root(request: Request):
-    if not request.cookies.get("voxeval_session_id"):
-        return RedirectResponse(url="/setup")
-    return RedirectResponse(url="/prebuilt/")
+async def root():
+    # Always land on preparation: the 24h session cookie would otherwise send
+    # returning users straight to the interviewer with a stale session.
+    return RedirectResponse(url="/setup")
 
 
 @app.post("/api/prepare")
@@ -108,6 +125,15 @@ async def prepare_session(
             {"stage": "prepare", "message": str(exc)},
             counter="error.total",
         )
+        code = getattr(exc, "code", None)
+        if code in (429, 500, 502, 503, 504) or exc.__class__.__name__ in (
+            "ServerError",
+            "ClientError",
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="The planner is busy right now — please retry in a moment.",
+            )
         raise
     duration_ms = (time.perf_counter() - started) * 1000
     active_plans[session_id] = plan
@@ -168,13 +194,23 @@ async def _create_webrtc_session(
         )
         return webrtc_conn.get_answer()
 
+    if len(active_calls) >= MAX_CONCURRENT_INTERVIEWS:
+        raise HTTPException(
+            status_code=409,
+            detail="Another interview is already in progress; only one can run at a time.",
+        )
+
     webrtc_conn = SmallWebRTCConnection(
         ice_servers=[IceServer(urls="stun:stun.l.google.com:19302")]
     )
+    # Reserve synchronously, before the first await, so two offers cannot both
+    # pass the concurrency check.
+    active_calls[webrtc_conn.pc_id] = session_id
     started = time.perf_counter()
     try:
         await webrtc_conn.initialize(sdp=request["sdp"], type=request["type"])
     except Exception as exc:
+        active_calls.pop(webrtc_conn.pc_id, None)
         await observability.emit(
             db_conn,
             session_id,
@@ -202,10 +238,12 @@ async def _create_webrtc_session(
         try:
             await run_interview_bot(webrtc_conn, session_id, plan, db_conn)
         finally:
+            active_calls.pop(webrtc_conn.pc_id, None)
             done_event.set()
 
     @webrtc_conn.event_handler("closed")
     async def on_closed(connection: SmallWebRTCConnection):
+        active_calls.pop(connection.pc_id, None)
         pcs_map.pop(connection.pc_id, None)
         event = bot_done_events.pop(connection.pc_id, None)
         if event is not None:
@@ -354,6 +392,18 @@ async def get_report(session_id: str):
         raise HTTPException(status_code=404, detail="Report not ready yet")
 
 
+@app.get("/api/report/{session_id}/markdown")
+async def get_report_markdown(session_id: str):
+    report_file = os.path.join(settings.reports_dir, f"{session_id}.md")
+    if not os.path.exists(report_file):
+        raise HTTPException(status_code=404, detail="Report not ready yet")
+    return FileResponse(
+        report_file,
+        media_type="text/markdown",
+        filename=f"voxeval-{session_id}.md",
+    )
+
+
 def _evidence_grounded_rate(session_id: str, report) -> float:
     """Fraction of scorecard evidence quotes verbatim in the candidate's transcript."""
     if not report.question_breakdown:
@@ -384,20 +434,24 @@ def _rows_as_dicts(cursor) -> list[dict]:
 
 @app.get("/api/health")
 async def health():
-    """Liveness/readiness probe for the server, database, model, and API keys."""
+    """Liveness/readiness probe for the server, database, model, and local voice."""
     try:
         await asyncio.to_thread(lambda: db_conn.execute("SELECT 1").fetchone())
         database = "ok"
     except Exception as exc:
         database = f"error: {exc}"
-    keys_ok = bool(settings.google_api_key) and bool(settings.groq_api_key)
-    status = "ok" if database == "ok" and keys_ok else "degraded"
+    try:
+        model_path, _ = await asyncio.to_thread(resolve_stt_model)
+        voice = f"ok: {model_path}"
+    except VoiceAssetsMissing as exc:
+        voice = f"missing: {exc}"
+    ready = database == "ok" and voice.startswith("ok") and bool(settings.google_api_key)
     return {
-        "status": status,
+        "status": "ok" if ready else "degraded",
         "database": database,
         "embedding_model_loaded": db._embedder is not None,
         "google_api_key_configured": bool(settings.google_api_key),
-        "groq_api_key_configured": bool(settings.groq_api_key),
+        "local_voice": voice,
         "uptime_seconds": observability.snapshot()["uptime_seconds"],
     }
 
@@ -434,9 +488,59 @@ async def list_sessions():
             LIMIT 100
             """
         )
-        return _rows_as_dicts(cursor)
+        rows = _rows_as_dicts(cursor)
+        for row in rows:
+            row["report_ready"] = os.path.exists(
+                os.path.join(settings.reports_dir, f"{row['session_id']}.json")
+            )
+        return rows
 
     return JSONResponse(content=await asyncio.to_thread(query))
+
+
+@app.get("/api/sessions/{session_id}")
+async def session_detail(session_id: str):
+    def query():
+        row = db_conn.execute(
+            """
+            SELECT session_id, candidate_name, role_title, status, created_at,
+                   interview_plan_json
+            FROM sessions WHERE session_id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            question_count = len(InterviewPlan.model_validate_json(row[5]).questions)
+        except Exception:
+            question_count = 0
+        return {
+            "session_id": row[0],
+            "candidate_name": row[1],
+            "role_title": row[2],
+            "status": row[3],
+            "created_at": row[4],
+            "question_count": question_count,
+            "report_ready": os.path.exists(
+                os.path.join(settings.reports_dir, f"{session_id}.json")
+            ),
+            "active_call": session_id in active_calls.values(),
+        }
+
+    detail = await asyncio.to_thread(query)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return JSONResponse(content=detail)
+
+
+@app.get("/api/sessions/{session_id}/turns")
+async def session_turns(session_id: str, after: int = 0, limit: int = 500):
+    """Incremental transcript for the live interview page."""
+    turns = await asyncio.to_thread(
+        db.load_turns_sync, db_conn, session_id, after, min(max(limit, 1), 1000)
+    )
+    return JSONResponse(content=turns)
 
 
 @app.get("/api/sessions/{session_id}/events")
@@ -492,6 +596,33 @@ async def setup_page():
     """Form to supply candidate role, resume/JD, and repo context before connecting."""
     return FileResponse(
         os.path.join(os.path.dirname(__file__), "static", "setup.html"),
+        media_type="text/html",
+    )
+
+
+@app.get("/interview/{session_id}", response_class=HTMLResponse)
+async def interview_page(session_id: str):
+    """Candidate interview room: WebRTC call, live transcript and report handoff."""
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "interview.html"),
+        media_type="text/html",
+    )
+
+
+@app.get("/report/{session_id}", response_class=HTMLResponse)
+async def report_page(session_id: str):
+    """Evidence-cited scorecard for a finished interview."""
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "report.html"),
+        media_type="text/html",
+    )
+
+
+@app.get("/sessions", response_class=HTMLResponse)
+async def sessions_page():
+    """Read-only ledger of prepared and completed interviews."""
+    return FileResponse(
+        os.path.join(os.path.dirname(__file__), "static", "sessions.html"),
         media_type="text/html",
     )
 

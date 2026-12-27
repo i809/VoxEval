@@ -167,6 +167,33 @@ def record_turn_sync(
         conn.commit()
 
 
+def load_turns_sync(
+    conn: sqlite3.Connection, session_id: str, after: int = 0, limit: int = 500
+) -> list[dict]:
+    """Transcript turns for a session after a turn_id cursor (live UI polling)."""
+    with _db_lock:
+        rows = conn.execute(
+            """
+            SELECT turn_id, question_idx, speaker, content, created_at
+            FROM turns
+            WHERE session_id = ? AND turn_id > ?
+            ORDER BY turn_id ASC
+            LIMIT ?
+            """,
+            (session_id, after, limit),
+        ).fetchall()
+    return [
+        {
+            "turn_id": row[0],
+            "question_idx": row[1],
+            "speaker": row[2],
+            "content": row[3],
+            "created_at": row[4],
+        }
+        for row in rows
+    ]
+
+
 def store_indexed_chunks_sync(
     conn: sqlite3.Connection,
     session_id: str,

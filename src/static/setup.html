@@ -3,134 +3,154 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VoxEval · Interview Setup</title>
-  <style>
-    :root { --bg:#0b0f14; --panel:#141a22; --border:#24303c; --text:#e6edf3;
-            --muted:#8b98a5; --accent:#3fb950; --info:#58a6ff; --err:#f85149; }
-    * { box-sizing: border-box; }
-    body { margin:0; background:var(--bg); color:var(--text);
-           font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif; }
-    header { padding:16px 24px; border-bottom:1px solid var(--border); background:#0e141b;
-             display:flex; align-items:center; gap:18px; }
-    header h1 { font-size:18px; margin:0; }
-    header a { color:var(--info); text-decoration:none; font-size:13px; }
-    main { max-width:880px; margin:0 auto; padding:26px 20px 60px; }
-    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px;
-            padding:22px 24px; }
-    h2 { font-size:15px; margin:0 0 6px; }
-    p.hint { color:var(--muted); margin:0 0 20px; font-size:13px; }
-    .row { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
-    @media (max-width:700px) { .row { grid-template-columns:1fr; } }
-    label { display:block; font-size:12px; color:var(--muted); margin:0 0 5px; }
-    input, textarea, select { width:100%; background:#0d131a; color:var(--text);
-            border:1px solid var(--border); border-radius:6px; padding:9px 11px;
-            font:inherit; margin-bottom:14px; }
-    textarea { min-height:110px; resize:vertical; }
-    input:focus, textarea:focus, select:focus { outline:none; border-color:var(--info); }
-    button { background:var(--accent); color:#07140b; border:0; border-radius:7px;
-             padding:11px 20px; font-weight:650; font-size:14px; cursor:pointer; }
-    button:disabled { opacity:.5; cursor:wait; }
-    .status { margin-top:14px; font-size:13px; color:var(--warn); }
-    .ok { color:var(--accent); }
-  </style>
+  <title>VoxEval · Prepare an interview</title>
+  <link rel="stylesheet" href="/static/app.css" />
 </head>
 <body>
-<header>
-  <h1>VoxEval · Interview Setup</h1>
-  <a href="/prebuilt/">Interviewer UI</a>
-  <a href="/observe">Observe</a>
-</header>
-<main>
-  <div class="card">
-    <h2>Who are you interviewing?</h2>
-    <p class="hint">This context is indexed locally and used to build a grounded rubric, a personalized greeting, and topic-specific follow-ups.</p>
-    <form id="form">
-      <div class="row">
-        <div><label>Candidate name</label><input name="candidate_name" placeholder="Arka" required /></div>
-        <div><label>Role title</label><input name="role_title" placeholder="AI Systems Engineer" required /></div>
-        <div><label>Seniority</label><input name="seniority" placeholder="Senior / Staff" /></div>
-        <div><label>Company</label><input name="company" placeholder="Current company" /></div>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="wordmark" href="/setup">Vox<span>Eval</span></a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/setup" aria-current="page">Prepare</a>
+      <a href="/sessions">Sessions</a>
+      <a href="/observe">Observe</a>
+      <a href="/prebuilt/">Classic client</a>
+    </nav>
+  </header>
+
+  <main class="page" id="main">
+    <div class="page-intro">
+      <p class="eyebrow">step 1 of 3 · prepare</p>
+      <h1>Set the interview brief.</h1>
+      <p class="lede">
+        The candidate’s material is indexed on this machine and turned into a grounded
+        rubric, a greeting and topic-specific follow-ups. Nothing about the voice path
+        leaves the host.
+      </p>
+    </div>
+
+    <form id="form" class="form-ledger" novalidate>
+      <div class="field">
+        <label for="candidate_name">Candidate name</label>
+        <input id="candidate_name" name="candidate_name" placeholder="Arka" autocomplete="off" required />
       </div>
-      <label>Interviewer persona</label>
-      <select name="persona">
-        <option value="A warm, senior staff engineer who keeps questions concise and grounded">Warm senior engineer</option>
-        <option value="A rigorous systems interviewer who probes depth without lecturing">Rigorous systems interviewer</option>
-        <option value="A friendly peer engineer having a technical conversation">Friendly peer</option>
-      </select>
-      <label>Interviewer voice</label>
-      <select name="voice">
-        <option value="Charon">Charon — deep, calm</option>
-        <option value="Puck">Puck — bright</option>
-        <option value="Kore">Kore — firm</option>
-        <option value="Fenrir">Fenrir — strong</option>
-        <option value="Aoede">Aoede — melodic</option>
-        <option value="Leda">Leda — expressive</option>
-        <option value="Orus">Orus — firm</option>
-        <option value="Zephyr">Zephyr — bright</option>
-      </select>
-      <label>Focus topics (comma separated)</label>
-      <input name="focus_topics" placeholder="Raft consensus, WAL durability, log compaction" />
-      <label>Off-limit topics (comma separated)</label>
-      <input name="avoid_topics" placeholder="Salary, personal life" />
-      <label>Resume PDF (optional)</label>
-      <input type="file" id="resume_pdf" accept="application/pdf" />
-      <label>Resume / background (paste text)</label>
-      <textarea name="resume_text" placeholder="Paste the candidate's resume, or upload a PDF above..."></textarea>
-      <label>Job description (paste text)</label>
-      <textarea name="jd_text" placeholder="Paste the role requirements..."></textarea>
-      <label>GitHub repository URL (optional)</label>
-      <input name="source_input" placeholder="https://github.com/owner/repo" />
-      <button type="submit" id="submit">Prepare interview</button>
-      <div class="status" id="status"></div>
+      <div class="field">
+        <label for="role_title">Role title</label>
+        <input id="role_title" name="role_title" placeholder="AI Systems Engineer" required />
+      </div>
+      <div class="field">
+        <label for="seniority">Seniority</label>
+        <input id="seniority" name="seniority" placeholder="Senior / Staff" />
+      </div>
+      <div class="field">
+        <label for="company">Current company</label>
+        <input id="company" name="company" placeholder="Acme" />
+      </div>
+      <div class="field">
+        <label for="persona">Interviewer persona</label>
+        <select id="persona" name="persona">
+          <option value="A warm, senior staff engineer who keeps questions concise and grounded">Warm senior engineer</option>
+          <option value="A rigorous systems interviewer who probes depth without lecturing">Rigorous systems interviewer</option>
+          <option value="A friendly peer engineer having a technical conversation">Friendly peer</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="focus_topics">Focus topics</label>
+        <input id="focus_topics" name="focus_topics" placeholder="Raft consensus, WAL durability, log compaction" />
+        <p class="hint">Comma separated. Leave empty to infer from the material.</p>
+      </div>
+      <div class="field">
+        <label for="avoid_topics">Off-limit topics</label>
+        <input id="avoid_topics" name="avoid_topics" placeholder="Salary, personal life" />
+      </div>
+      <div class="field">
+        <label for="resume_pdf">Resume PDF</label>
+        <input type="file" id="resume_pdf" accept="application/pdf" />
+        <p class="hint">Optional. Text is extracted locally and merged with the field below.</p>
+      </div>
+      <div class="field">
+        <label for="resume_text">Resume / background</label>
+        <textarea id="resume_text" name="resume_text" rows="5" placeholder="Paste the candidate’s resume, or upload a PDF above…"></textarea>
+      </div>
+      <div class="field">
+        <label for="jd_text">Job description</label>
+        <textarea id="jd_text" name="jd_text" rows="4" placeholder="Paste the role requirements…"></textarea>
+      </div>
+      <div class="field">
+        <label for="source_input">Source URL</label>
+        <input id="source_input" name="source_input" placeholder="https://github.com/owner/repo" />
+        <p class="hint">Optional public repository or text source to ingest.</p>
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" id="submit" class="button">Prepare interview</button>
+        <span class="status-line" role="status" aria-live="polite" id="status"></span>
+      </div>
+      <p class="notice error mt-2" id="error" role="alert" hidden></p>
     </form>
-  </div>
-</main>
-<script>
-const $ = (id) => document.getElementById(id);
-const split = (v) => v.split(',').map(s => s.trim()).filter(Boolean);
-$('form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const btn = $('submit'), status = $('status');
-  const f = new FormData(e.target);
-  btn.disabled = true; status.className = 'status'; status.textContent = 'Compiling rubric and indexing context…';
-  try {
-    let resumeText = f.get('resume_text') || '';
-    const pdf = $('resume_pdf').files[0];
-    if (pdf) {
-      status.textContent = 'Extracting text from resume PDF…';
-      const form = new FormData();
-      form.append('file', pdf);
-      const up = await fetch('/api/upload', { method: 'POST', body: form });
-      if (!up.ok) throw new Error((await up.json()).detail || 'PDF upload failed');
-      resumeText = (await up.json()).text;
-    }
-    const payload = {
-      candidate_name: f.get('candidate_name'),
-      role_title: f.get('role_title'),
-      seniority: f.get('seniority'),
-      company: f.get('company'),
-      persona: f.get('persona'),
-      profile: { voice: f.get('voice') },
-      focus_topics: split(f.get('focus_topics') || ''),
-      avoid_topics: split(f.get('avoid_topics') || ''),
-      resume_text: resumeText,
-      jd_text: f.get('jd_text'),
-      source_input: f.get('source_input'),
-    };
-    const r = await fetch('/api/prepare', {
-      method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload)
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const split = (value) => value.split(',').map((part) => part.trim()).filter(Boolean);
+
+    $('form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const button = $('submit');
+      const status = $('status');
+      const error = $('error');
+      const data = new FormData(event.target);
+
+      if (!data.get('candidate_name') || !data.get('role_title')) {
+        error.hidden = false;
+        error.textContent = 'Candidate name and role title are required.';
+        return;
+      }
+
+      button.disabled = true;
+      error.hidden = true;
+      status.textContent = 'Compiling the rubric and indexing context…';
+      try {
+        let resumeText = data.get('resume_text') || '';
+        const pdf = $('resume_pdf').files[0];
+        if (pdf) {
+          status.textContent = 'Extracting text from the resume PDF…';
+          const form = new FormData();
+          form.append('file', pdf);
+          const upload = await fetch('/api/upload', { method: 'POST', body: form });
+          if (!upload.ok) throw new Error((await upload.json()).detail || 'PDF upload failed');
+          resumeText = (await upload.json()).text;
+        }
+
+        const payload = {
+          candidate_name: data.get('candidate_name'),
+          role_title: data.get('role_title'),
+          seniority: data.get('seniority'),
+          company: data.get('company'),
+          persona: data.get('persona'),
+          focus_topics: split(data.get('focus_topics') || ''),
+          avoid_topics: split(data.get('avoid_topics') || ''),
+          resume_text: resumeText,
+          jd_text: data.get('jd_text'),
+          source_input: data.get('source_input'),
+        };
+        const response = await fetch('/api/prepare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!response.ok) throw new Error((await response.json()).detail || response.status);
+        const prepared = await response.json();
+        document.cookie = `voxeval_session_id=${encodeURIComponent(prepared.session_id)}; path=/; max-age=86400`;
+        status.textContent = `Session ${prepared.session_id} ready. Opening the interview room…`;
+        location.href = `/interview/${encodeURIComponent(prepared.session_id)}`;
+      } catch (err) {
+        error.hidden = false;
+        error.textContent = err.message;
+        status.textContent = '';
+        button.disabled = false;
+      }
     });
-    if (!r.ok) throw new Error((await r.json()).detail || r.status);
-    const data = await r.json();
-    document.cookie = `voxeval_session_id=${encodeURIComponent(data.session_id)}; path=/; max-age=86400`;
-    status.className = 'status ok';
-    status.textContent = `Session ${data.session_id} ready. Opening interviewer…`;
-    setTimeout(() => { location.href = '/prebuilt/'; }, 700);
-  } catch (err) {
-    status.textContent = `Error: ${err.message}`;
-    btn.disabled = false;
-  }
-});
-</script>
+  </script>
 </body>
 </html>

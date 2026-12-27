@@ -15,7 +15,6 @@ class CandidateProfile(BaseModel):
     focus_topics: list[str] = Field(default_factory=list)
     avoid_topics: list[str] = Field(default_factory=list)
     persona: str = "A warm, senior staff engineer who keeps questions concise and grounded"
-    voice: str = "Charon"
 
 
 class InterviewQuestion(BaseModel):
@@ -72,6 +71,12 @@ class AnswerEvaluation(BaseModel):
     score: int = Field(ge=0, le=5)
     off_topic: bool = False
     rationale: str = ""
+    # True when no LLM produced this evaluation: never treat it as a real
+    # score (the orchestrator asks the candidate to repeat instead).
+    degraded: bool = False
+    # Drafted in the same structured call as the evaluation so the follow-up
+    # node needs no second LLM round-trip. Empty when no probe is warranted.
+    followup_draft: str = ""
 
 
 class QuestionScore(BaseModel):

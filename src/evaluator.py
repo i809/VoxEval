@@ -1,6 +1,8 @@
 import asyncio
 import os
 import sqlite3
+
+import httpx
 from google import genai
 from google.genai.errors import APIError
 from loguru import logger
@@ -9,11 +11,48 @@ from src.config import settings
 from src.db import _db_lock
 from src.schemas import EvaluationReport, InterviewPlan, QuestionScore
 
+# The report must never block the post-call path for minutes: every provider
+# attempt is deadline-bounded, and the whole grading phase has one budget.
+GRADER_GROQ_TIMEOUT_SECS = 20.0
+GRADER_MODEL_TIMEOUT_SECS = 20.0
+GRADER_TOTAL_BUDGET_SECS = 45.0
+
 
 def _get_genai_client() -> genai.Client:
     if not settings.google_api_key:
         raise ValueError("GOOGLE_API_KEY is not configured in the environment or .env")
     return genai.Client(api_key=settings.google_api_key)
+
+
+_REPORT_JSON_CONTRACT = (
+    "Return only a JSON object with keys: session_id (string), candidate_name (string), "
+    "role_title (string), overall_score (number 0-5), hire_recommendation (one of "
+    "STRONG_YES, YES, LEAN_NO, NO), executive_summary (string), question_breakdown "
+    "(list of objects with question_id, topic, score (integer 0-5), evidence_quote, "
+    "grounded_chunk_id (integer), strengths (list of strings), gaps (list of strings))."
+)
+
+
+async def _groq_grade(prompt: str) -> EvaluationReport:
+    """Fast JSON-mode grader on Groq; validated before it is trusted."""
+    body = {
+        "model": settings.groq_model,
+        "messages": [
+            {"role": "user", "content": f"{prompt}\n\n{_REPORT_JSON_CONTRACT}"}
+        ],
+        "temperature": 0.2,
+        "max_tokens": 4096,
+        "response_format": {"type": "json_object"},
+    }
+    async with httpx.AsyncClient(timeout=GRADER_GROQ_TIMEOUT_SECS) as client:
+        resp = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            json=body,
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+        )
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"]
+    return EvaluationReport.model_validate_json(content)
 
 
 def _load_grading_context_sync(
@@ -130,41 +169,80 @@ VERBATIM INTERVIEW TRANSCRIPT & FSM EVENTS:
 
 SCORING RULES:
 1. Score each question from 0 to 5 strictly against `expected_concepts`.
-2. Every `evidence_quote` MUST be an exact verbatim substring from a CANDIDATE line in the transcript above (or "No technical response provided" if unanswered).
+2. Every `evidence_quote` MUST be an exact verbatim substring from a CANDIDATE line in the transcript above (or "No technical response provided" if unanswered). Choose the STRONGEST candidate line that supports that question's score and strengths: when a substantive attempt exists, never cite a later "I'm not sure" / "I don't know" line as the evidence.
 3. Cite the valid integer `grounded_chunk_id` from the source chunks above.
 """
 
-    client = _get_genai_client()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + GRADER_TOTAL_BUDGET_SECS
+
+    def remaining() -> float:
+        return deadline - loop.time()
+
     report: EvaluationReport | None = None
-    for model_name in (settings.grader_model, settings.grader_fallback_model):
-        for attempt in range(3):
-            try:
-                resp = await client.aio.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "response_schema": EvaluationReport,
-                    },
-                )
-                report = EvaluationReport.model_validate_json(resp.text)
-                report.session_id = session_id
-                break
-            except APIError as exc:
-                # 429 is handled by immediate model fallback (per the design); 5xx is transient.
-                transient = exc.code in (500, 502, 503, 504)
-                if transient and attempt < 2:
-                    delay = 2 ** attempt
-                    logger.warning(
-                        f"Grader model {model_name} returned {exc.code}; retrying in {delay}s "
-                        f"(attempt {attempt + 1}/3)."
+
+    # Fast path first: Groq JSON mode measured much faster than Gemini here.
+    if settings.groq_api_key and remaining() > 0:
+        try:
+            report = await asyncio.wait_for(
+                _groq_grade(prompt),
+                timeout=min(GRADER_GROQ_TIMEOUT_SECS, remaining()),
+            )
+            report.session_id = session_id
+            logger.info(f"[{session_id}] Grader fast path (Groq) succeeded.")
+        except Exception as exc:
+            logger.warning(f"Groq grader failed ({exc}); trying Gemini.")
+            report = None
+
+    if report is None and settings.google_api_key:
+        client = _get_genai_client()
+        for model_name in (settings.grader_model, settings.grader_fallback_model):
+            for attempt in range(2):
+                budget = remaining()
+                if budget <= 0:
+                    break
+                try:
+                    resp = await asyncio.wait_for(
+                        client.aio.models.generate_content(
+                            model=model_name,
+                            contents=prompt,
+                            config={
+                                "response_mime_type": "application/json",
+                                "response_schema": EvaluationReport,
+                            },
+                        ),
+                        timeout=min(GRADER_MODEL_TIMEOUT_SECS, budget),
                     )
-                    await asyncio.sleep(delay)
-                    continue
-                logger.warning(f"Grader model {model_name} failed ({exc}); trying next model.")
+                    report = EvaluationReport.model_validate_json(resp.text)
+                    report.session_id = session_id
+                    break
+                except TimeoutError:
+                    logger.warning(
+                        f"Grader model {model_name} hit its deadline; trying next model."
+                    )
+                    break
+                except APIError as exc:
+                    # 429 falls through to the next model; 5xx gets one short retry
+                    # only while the overall budget allows it.
+                    transient = exc.code in (500, 502, 503, 504)
+                    if transient and attempt == 0 and remaining() > 2:
+                        logger.warning(
+                            f"Grader model {model_name} returned {exc.code}; retrying once."
+                        )
+                        await asyncio.sleep(1)
+                        continue
+                    logger.warning(
+                        f"Grader model {model_name} failed ({exc}); trying next model."
+                    )
+                    break
+                except Exception as exc:
+                    logger.warning(
+                        f"Grader model {model_name} returned an invalid report ({exc}); "
+                        "trying next model."
+                    )
+                    break
+            if report is not None:
                 break
-        if report is not None:
-            break
 
     if report is None:
         logger.warning(

@@ -1,5 +1,10 @@
 # `architecture&stack.md`
 
+> **HISTORICAL (pre-cascade).** This document describes the earlier Gemini Live + Groq shadow-ASR
+> design. The current design is
+> `VoxEval — Architecture, Stack and Build Plan (Cascade, Local v1).md`; the code no longer has
+> `src/transcriber.py`, the Gemini Live actor, or the Groq dependency.
+
 ## 1. System Overview & Three-Plane Architecture
 
 **VoxEval** is a full-duplex AI technical interviewer engineered for Linux. It eliminates the multi-second latency of cascaded voice bots (`STT → RAG → LLM → TTS`) and avoids external supervisor HTTP race conditions by splitting execution into three decoupled planes:

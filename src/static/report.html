@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VoxEval · Scorecard</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="wordmark" href="/setup">Vox<span>Eval</span></a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="/setup">Prepare</a>
+      <a href="/sessions">Sessions</a>
+      <a href="/observe">Observe</a>
+      <a href="/prebuilt/">Classic client</a>
+    </nav>
+  </header>
+
+  <main class="page" id="main">
+    <p class="eyebrow">step 3 of 3 · scorecard</p>
+
+    <p class="notice mt-2" id="loading" role="status">Loading the scorecard…</p>
+    <p class="notice warn mt-2" id="pending" role="status" hidden>
+      The scorecard is still being written. This page refreshes itself.
+    </p>
+    <p class="notice error mt-2" id="error" role="alert" hidden></p>
+
+    <article id="report" hidden>
+      <div class="score-head">
+        <div class="score-stamp" aria-hidden="true">
+          <span class="value" id="overall">0.0</span>
+          <span class="scale">out of 5.0</span>
+          <span class="rec" id="recommendation"></span>
+        </div>
+        <div class="summary-block">
+          <h1 id="candidate"></h1>
+          <p class="meta" id="meta"></p>
+          <p id="summary"></p>
+        </div>
+      </div>
+
+      <div class="rule-title">
+        <h2>Question ledger</h2>
+        <span class="eyebrow" id="question-count"></span>
+      </div>
+      <section id="questions" aria-label="Per-question scores"></section>
+
+      <div class="form-actions">
+        <a class="button secondary" id="download-json" href="#">Download JSON</a>
+        <a class="button secondary" id="download-md" href="#">Download Markdown</a>
+        <button type="button" class="button secondary" id="print">Print</button>
+        <a class="button" href="/sessions">All sessions</a>
+      </div>
+    </article>
+  </main>
+
+  <script src="/static/report.js"></script>
+</body>
+</html>
