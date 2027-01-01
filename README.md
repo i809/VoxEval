@@ -59,7 +59,7 @@ for the current design. `project_details.txt` is kept as the pre-cascade histori
 | Runtime / server | Python 3.12, FastAPI, Uvicorn, `uv` |
 | Voice pipeline | Pipecat 1.17 (`webrtc`, `silero`) |
 | Browser client | `pipecat-ai-small-webrtc-prebuilt` (`/prebuilt/`) |
-| Streaming STT | Moonshine `small-streaming` (`moonshine-voice`), keyterm-biased |
+| Streaming STT | Moonshine `small-streaming` (`moonshine-voice`), keyterm-biased (default); TinyASR `en-ru-uk` local pilot (`STT_PROVIDER=tinyasr`, `uv sync --extra tinyasr`) |
 | Turn detection | Silero VAD + Pipecat Smart Turn v3 |
 | TTS | Piper `en_US-lessac-medium` through the Moonshine TTS engine |
 | Local embeddings | `BAAI/bge-small-en-v1.5` via `fastembed` ONNX (CPU, 384-d) |

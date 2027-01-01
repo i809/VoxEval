@@ -23,6 +23,7 @@ from src.schemas import InterviewPlan
 from src.voice.assets import resolve_stt_model
 from src.voice.groq_tts import GroqOrpheusTTSService
 from src.voice.stt import MoonshineStreamingSTTService
+from src.voice.stt_tinyasr import TinyASRStreamingSTTService
 from src.voice.tts import MoonshineTTSService
 
 _TRACING_SET_UP = False
@@ -68,13 +69,20 @@ def _setup_tracing() -> None:
 
 def build_pipeline(transport, session_id: str, plan: InterviewPlan, db_conn) -> tuple[Pipeline, InterviewOrchestrator]:
     """Wire STT -> turn detection -> orchestrator -> TTS. Pure construction, no I/O."""
-    model_path, model_arch = resolve_stt_model()
-    stt = MoonshineStreamingSTTService(
-        model_path=model_path,
-        model_arch=model_arch,
-        update_interval=settings.stt_update_interval,
-        keyterm_boost=settings.stt_keyterm_boost,
-    )
+    if settings.stt_provider == "tinyasr":
+        stt = TinyASRStreamingSTTService(
+            model_id=settings.tinyasr_model,
+            language=settings.tinyasr_language,
+            threads=settings.tinyasr_threads,
+        )
+    else:
+        model_path, model_arch = resolve_stt_model()
+        stt = MoonshineStreamingSTTService(
+            model_path=model_path,
+            model_arch=model_arch,
+            update_interval=settings.stt_update_interval,
+            keyterm_boost=settings.stt_keyterm_boost,
+        )
     orchestrator = InterviewOrchestrator(
         session_id=session_id,
         plan=plan,

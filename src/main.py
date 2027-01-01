@@ -461,8 +461,11 @@ async def health():
     except Exception as exc:
         database = f"error: {exc}"
     try:
-        model_path, _ = await asyncio.to_thread(resolve_stt_model)
-        voice = f"ok: {model_path}"
+        if settings.stt_provider == "tinyasr":
+            voice = f"ok: tinyasr/{settings.tinyasr_model}"
+        else:
+            model_path, _ = await asyncio.to_thread(resolve_stt_model)
+            voice = f"ok: {model_path}"
     except VoiceAssetsMissing as exc:
         voice = f"missing: {exc}"
     ready = database == "ok" and voice.startswith("ok") and bool(settings.google_api_key)

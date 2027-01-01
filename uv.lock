@@ -3871,6 +3871,21 @@ wheels = [
 ]
 
 [[package]]
+name = "tinyasr"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "av" },
+    { name = "platformdirs" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/26/3b/a3986473ee202cb0c724e6d24e292563badd2df85234e1ee20a7fd3adb1d/tinyasr-0.3.0.tar.gz", hash = "sha256:f8ee595559ce0f1f31f306cd034729702e20e52aca6d21ef5a403d64b86402ec", size = 796701, upload-time = "2026-12-31T16:06:25.662Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/be/3e080a200b3aa219b2fe7524cb5d3f436243b90d51bacb9002593f94fa09/tinyasr-0.3.0-cp312-abi3-macosx_14_0_arm64.whl", hash = "sha256:09a74b0a32a5ac468a48686b6d706860377ca2a82c6c64d52c65178ab8105907", size = 665207, upload-time = "2026-12-31T16:06:22.486Z" },
+    { url = "https://files.pythonhosted.org/packages/04/ea/316340906874ecc19448fadda1c7f1fe4862d918c2b15e19b95fc496ff3c/tinyasr-0.3.0-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:76ff770b849181de54faab8fc6520080b58b8f37b24f51893afcb402309cc69d", size = 816968, upload-time = "2026-12-31T16:06:23.591Z" },
+    { url = "https://files.pythonhosted.org/packages/31/ab/a70a7e2692727f663b215a7c7b4ad65de76c16867433ab1b52eb476678c2/tinyasr-0.3.0-cp312-abi3-win_amd64.whl", hash = "sha256:d0388b7088d993ab2a42d431bc21762f119164fe6dbcc00acc348b15a18d2a9f", size = 761627, upload-time = "2026-12-31T16:06:24.645Z" },
+]
+
+[[package]]
 name = "tokenizers"
 version = "0.23.3"
 source = { registry = "https://pypi.org/simple" }
@@ -4160,6 +4175,11 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
+[package.optional-dependencies]
+tinyasr = [
+    { name = "tinyasr" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
@@ -4184,9 +4204,11 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "pymupdf", specifier = ">=2.2" },
     { name = "sqlite-vec", specifier = ">=0.1.9" },
+    { name = "tinyasr", marker = "extra == 'tinyasr'", specifier = "==0.3.0" },
     { name = "trafilatura", specifier = ">=2.4.0" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
+provides-extras = ["tinyasr"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.0.0" }]

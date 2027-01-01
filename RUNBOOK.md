@@ -24,6 +24,10 @@ key. The voice models (Moonshine STT + Piper voice) are downloaded once on first
 `~/.cache/moonshine_voice` and then run fully offline. `uv` downloads the correct interpreter
 automatically.
 
+Optional TinyASR pilot STT: `uv sync --extra tinyasr`, then start with
+`STT_PROVIDER=tinyasr ./run.sh`. The English model is warmed at startup and then runs offline;
+Moonshine remains the default.
+
 ---
 
 ## 2. Install dependencies

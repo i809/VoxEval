@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     db_path: str = "data/voxeval.db"
     reports_dir: str = "reports"
 
+    # STT engine: "moonshine" (default) or "tinyasr" (pilot; see runbook).
+    stt_provider: str = "moonshine"
+    tinyasr_model: str = "en-ru-uk"
+    tinyasr_language: str = "en"
+    tinyasr_threads: int = 2
+
     # Local voice: one Moonshine cache holds the STT model and the TTS voice.
     voice_cache_dir: str = ""  # empty -> ~/.cache/moonshine_voice
     stt_model_arch: str = "small_streaming"

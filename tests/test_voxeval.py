@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     StartFrame,
     TranscriptionFrame,
@@ -41,6 +42,7 @@ from src.langfuse_utils import get_client, tracing_enabled
 from src.orchestrator import InterviewOrchestrator, _extract_keyterms
 from src.schemas import AnswerEvaluation, CandidateProfile, EvaluationReport, InterviewPlan, InterviewQuestion, QuestionScore
 from src.voice.stt import MoonshineStreamingSTTService
+from src.voice.stt_tinyasr import TinyASRStreamingSTTService, _words_text
 from src.voice.tts import MoonshineTTSService
 
 
@@ -151,6 +153,77 @@ class _FakeTranscriber:
 
     def set_keyterms(self, keyterms):
         self.keyterms = list(keyterms)
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeTinyWord:
+    def __init__(self, text):
+        self.text = text
+        self.join = False
+
+
+class _FakeTinyPartial:
+    def __init__(self, words):
+        self.open = tuple(words)
+        self.tail = ()
+
+
+class _FakeTinyCommit:
+    def __init__(self, words):
+        self.words = tuple(words)
+
+
+class _FakeTinyStream:
+    """Context-manager stream mirroring the tinyasr binding event shape."""
+
+    def __init__(self):
+        self.pushed = bytearray()
+        self.entered = False
+        self.closed = False
+        self.finished = False
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+        return False
+
+    def push(self, chunk):
+        self.pushed.extend(chunk)
+        return [_FakeTinyPartial([_FakeTinyWord("We"), _FakeTinyWord("use")])]
+
+    def finish(self):
+        self.finished = True
+        return [
+            _FakeTinyCommit(
+                [
+                    _FakeTinyWord("We"),
+                    _FakeTinyWord("use"),
+                    _FakeTinyWord("randomized"),
+                    _FakeTinyWord("election"),
+                    _FakeTinyWord("timeouts."),
+                ]
+            )
+        ]
+
+
+class _FakeTinyModel:
+    instances: list["_FakeTinyModel"] = []
+
+    def __init__(self):
+        self.streams: list[_FakeTinyStream] = []
+        self.closed = False
+        _FakeTinyModel.instances.append(self)
+
+    def stream(self, language=None):
+        self.language = language
+        stream = _FakeTinyStream()
+        self.streams.append(stream)
+        return stream
 
     def close(self):
         self.closed = True
@@ -512,6 +585,66 @@ class TestVoxEval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(finals), 1)
         self.assertTrue(finals[0].finalized)
         self.assertEqual(finals[0].text, _FakeTranscriber.final_text)
+
+    async def test_tinyasr_adapter_streams_partial_and_finalizes(self):
+        _FakeTinyModel.instances.clear()
+        stt = TinyASRStreamingSTTService(
+            model_id="en-ru-uk",
+            language="en",
+            threads=2,
+            engine_factory=lambda: _FakeTinyModel(),
+        )
+        stt.set_keyterms(["randomized election timeout"])
+        collector = _FrameCollector()
+        pipeline = Pipeline([stt, collector])
+        task = PipelineTask(pipeline, params=PipelineParams(enable_metrics=False))
+        chunk_20ms = b"\x01\x00" * 1600  # 100 ms of 16 kHz s16 mono
+        frames_to_send = [
+            VADUserStartedSpeakingFrame(),
+            *[InputAudioRawFrame(audio=chunk_20ms, sample_rate=16000, num_channels=1) for _ in range(5)],
+            VADUserStoppedSpeakingFrame(),
+        ]
+
+        async def feed_frames():
+            await asyncio.sleep(0.05)
+            await task.queue_frames(frames_to_send)
+            await asyncio.sleep(0.4)
+            await task.stop_when_done()
+
+        await asyncio.gather(PipelineRunner().run(task), feed_frames())
+
+        model = _FakeTinyModel.instances[0]
+        self.assertEqual(model.language, "en")
+        self.assertTrue(model.streams[0].finished)
+        self.assertTrue(model.streams[0].closed)
+        self.assertEqual(stt._keyterms, ["randomized election timeout"])
+
+        interims = [f for f in collector.frames if isinstance(f, InterimTranscriptionFrame)]
+        self.assertTrue(any("We use" in f.text for f in interims))
+        finals = [f for f in collector.frames if isinstance(f, TranscriptionFrame)]
+        self.assertEqual(len(finals), 1)
+        self.assertTrue(finals[0].finalized)
+        self.assertEqual(finals[0].text, "We use randomized election timeouts.")
+
+    def test_tinyasr_words_text_joins_words(self):
+        words = [_FakeTinyWord("Hello"), _FakeTinyWord("world.")]
+        self.assertEqual(_words_text(words), "Hello world.")
+
+    async def test_pipeline_selects_tinyasr_when_configured(self):
+        transport = MagicMock()
+        transport.input.return_value = FrameProcessor()
+        transport.output.return_value = FrameProcessor()
+        with (
+            patch("src.bot.resolve_stt_model", return_value=("/models/stt", ModelArch.SMALL_STREAMING)),
+            patch.object(settings, "stt_provider", "tinyasr"),
+        ):
+            pipeline, _orch = bot.build_pipeline(transport, "sess_tiny", _sample_plan(), self.conn)
+        kinds = [type(p).__name__ for p in pipeline.processors]
+        self.assertIn("TinyASRStreamingSTTService", kinds)
+        with patch.object(settings, "stt_provider", "moonshine"):
+            pipeline, _orch = bot.build_pipeline(transport, "sess_moon", _sample_plan(), self.conn)
+        kinds = [type(p).__name__ for p in pipeline.processors]
+        self.assertIn("MoonshineStreamingSTTService", kinds)
 
     async def test_tts_streams_24khz_audio_and_barge_in_cancels(self):
         engine = _FakeEngine()

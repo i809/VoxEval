@@ -73,12 +73,31 @@ def resolve_stt_model() -> tuple[str, ModelArch]:
     return str(versions[-1]), ARCHS[arch]
 
 
+def warm_tinyasr() -> None:
+    """Provision and load-check the TinyASR model once at startup.
+
+    Downloads happen here (startup, with network), never during a call: the
+    adapter itself loads with ``offline=True`` against this warm cache.
+    """
+    from tinyasr import Model
+
+    model = Model(
+        settings.tinyasr_model, offline=False, threads=settings.tinyasr_threads
+    )
+    close = getattr(model, "close", None)
+    if callable(close):
+        close()
+
+
 def prepare_voice_assets() -> dict:
     """Provision (if needed) and load-check the local voice models once at startup."""
     arch = _arch_name()
-    model_path, model_arch = get_model_for_language(
-        "en", ARCHS[arch], cache_root=cache_root()
-    )
+    is_tinyasr = settings.stt_provider == "tinyasr"
+    model_path, model_arch = (None, None)
+    if not is_tinyasr:
+        model_path, model_arch = get_model_for_language(
+            "en", ARCHS[arch], cache_root=cache_root()
+        )
     ensure_tts_voice_downloaded(
         settings.tts_language,
         settings.tts_voice,
@@ -88,24 +107,33 @@ def prepare_voice_assets() -> dict:
     )
 
     # Load both engines once so the first interview does not pay model warm-up.
-    from moonshine_voice.transcriber import Transcriber
+    if is_tinyasr:
+        warm_tinyasr()
+    else:
+        from moonshine_voice.transcriber import Transcriber
 
-    transcriber = Transcriber(
-        model_path,
-        model_arch,
-        update_interval=settings.stt_update_interval,
-        options={"keyterm_boost": str(settings.stt_keyterm_boost)},
-    )
-    transcriber.close()
+        transcriber = Transcriber(
+            model_path,
+            model_arch,
+            update_interval=settings.stt_update_interval,
+            options={"keyterm_boost": str(settings.stt_keyterm_boost)},
+        )
+        transcriber.close()
 
     tts = text_to_speech_engine().load()
     tts.close()
 
     logger.info(
-        f"Local voice ready: {arch} ({model_path}) + {settings.tts_voice} "
+        f"Local voice ready: stt={settings.stt_provider} "
+        f"({model_path or settings.tinyasr_model}) + {settings.tts_voice} "
         f"under {cache_root()}"
     )
-    return {"stt_model_path": model_path, "stt_model_arch": model_arch, "tts_voice": settings.tts_voice}
+    return {
+        "stt_provider": settings.stt_provider,
+        "stt_model_path": model_path,
+        "stt_model_arch": model_arch,
+        "tts_voice": settings.tts_voice,
+    }
 
 
 def text_to_speech_engine(speed: float | None = None):
